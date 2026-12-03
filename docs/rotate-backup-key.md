@@ -1,4 +1,16 @@
-# Rotating the backup key after the purge
+# Rotating the backup key (post-quantum from 3 Dec 2026)
+
+**New keys are post-quantum (3 Dec 2026).** Every new backup key is made with
+`age-keygen -pq`: its public key starts `age1pq1…` (about 2,000 characters) and its private key
+`AGE-SECRET-KEY-PQ-1…`. A backup sealed to it is locked with X25519 and ML-KEM-768 together
+(age's `mlkem768x25519`), so a copy someone takes today stays shut unless both are broken
+("harvest now, decrypt later"; the app repo's `docs/design/hybrid-encryption.md`). It needs
+`age` 1.3.0 or later on the Mac. `BACKUP_AGE_RECIPIENT` takes exactly one key: never the old
+and the new together, because a file sealed to both opens with the old X25519 key alone. The
+registry refuses two keys, a key with a line break in it, a key cut short, and a private key.
+
+The steps below are the same whether this is the first post-quantum key or a later change.
+Section 8 is how to go back, and section 9 removes the old backups.
 
 **Why.** Every off-site backup is encrypted to the operator's backup key (README, "Off-site
 backups"). Backups taken before records were sealed, and before the purge
@@ -16,7 +28,9 @@ key. The old backups stay in the bucket until their lock runs out, but nobody ca
 - The steps below never print a private key or the operator token on screen.
 - Do it in one sitting if you can. It takes about 30 minutes.
 
-**What you need:** your computer with `age` (`brew install age`), the password manager,
+**What you need:** your computer with `age` 1.3.0 or later (`brew install age`, or
+`brew upgrade age` if it is already there; `age --version` must print 1.3.0 or higher), the
+password manager (Apple Passwords),
 the Railway dashboard, the Backblaze bucket page, and the operator token (in the password
 manager).
 
@@ -35,16 +49,29 @@ In Terminal on your own computer (not on Railway):
 
 ```
 mkdir -m 700 ~/veilcore-key-tmp
-age-keygen -o ~/veilcore-key-tmp/new-backup-key.txt
+umask 077
+age-keygen -pq -o ~/veilcore-key-tmp/new-backup-key.txt
+chmod 600 ~/veilcore-key-tmp/new-backup-key.txt
 ```
 
-It prints one line, `Public key: age1...`. That is the **public** key; it is safe to copy.
-The private key is only in the file. Now:
+It prints `Public key: age1pq1...`, a very long line. That is the **public** key; it is safe
+to copy, but don't copy it from the screen (it is easy to miss a piece). The private key is
+only in the file. Now:
 
 1. Open the file (`open -e ~/veilcore-key-tmp/new-backup-key.txt`), copy all of it into a
-   **new** password manager item named e.g. "VeilCore backup key (from <today's date>)".
-   Keep the old item for now.
-2. Delete the file and the folder:
+   **new** password manager item named e.g. "VeilCore backup key PQ (from <today's date>)".
+   Keep the old item for now. The private key line is short (`AGE-SECRET-KEY-PQ-1…`, 77
+   characters): also write it on paper, check it letter by letter, and keep the sheet with
+   the maintenance key's paper copy. Lose every copy and no one can open the new backups.
+2. Copy the public key to the clipboard straight from the file, for step 3:
+
+   ```
+   age-keygen -y ~/veilcore-key-tmp/new-backup-key.txt | tr -d '\n' | pbcopy
+   ```
+
+3. Only after the password manager item is saved (open it and check the line starts
+   `AGE-SECRET-KEY-PQ-1`): delete the file and the folder, and close the text editor window
+   without saving:
 
    ```
    rm -r ~/veilcore-key-tmp
@@ -55,17 +82,25 @@ password manager item saved before you delete the file.
 
 ## 3. Point the registry at the new key
 
-1. Railway, service `veilcore-api`, Variables: set `BACKUP_AGE_RECIPIENT` to the new
-   `age1...` public key. Deploy.
-2. Work out the new key's short id (the public key only):
+The registry code that takes a post-quantum key must be deployed **before** the variable is
+changed (an older build reads `age1pq1…` but its restore tool can't take the new private
+key). Check the deploy that has it is live first.
+
+1. Work out the new key's short id while the public key is still on the clipboard:
 
    ```
-   printf %s 'age1...the new public key...' | shasum -a 256 | cut -c1-12
+   pbpaste | tr -d '[:space:]' | shasum -a 256 | cut -c1-12
    ```
 
-3. In the deploy log, the line `backup: on, to ..., sealed to key <id>, ...` must show that
-   id. If it shows `BACKUP: ... not a valid age public key`, the key was copied wrongly: fix
-   the variable and deploy again.
+   Write the 12 characters down (they are not secret).
+2. Railway, service `veilcore-api`, Variables: edit `BACKUP_AGE_RECIPIENT`, select all of the
+   old value, paste (the whole `age1pq1…` line, one line, nothing added). Save, then Deploy.
+   Then clear the clipboard: `pbcopy < /dev/null`.
+3. In the deploy log, the line `backup: on, to ..., sealed to key <id> (post-quantum hybrid), ...`
+   must show that id. If it shows `BACKUP: ...` with a reason instead (not a valid age public
+   key, must be exactly one public key on one line), the key was copied wrongly: copy it again
+   from the password manager item with `age-keygen -y`, as in section 2, fix the variable and
+   deploy again. No backups are made while it says that.
 
 ## 4. Take a fresh backup now
 
@@ -89,7 +124,7 @@ printf 'x-operator-token: %s\n' "$VEILCORE_OPERATOR_TOKEN" \
 unset VEILCORE_OPERATOR_TOKEN
 ```
 
-`recipientId` is the new id, `lastError` is `null`.
+`recipientId` is the new id, `recipientKind` is `hybrid`, `lastError` is `null`.
 
 ## 5. Check the new backup opens with the new key, and not with the old one
 
@@ -99,13 +134,29 @@ unset VEILCORE_OPERATOR_TOKEN
 
    ```
    cd ~/veilcore-check
-   age -d -i <(pbpaste | grep -o 'AGE-SECRET-KEY-[0-9A-Z]*') FILE.sqlite.gz.age | gunzip > restored.db
+   age -d -i <(pbpaste | grep -oE 'AGE-SECRET-KEY-(PQ-)?1[0-9A-Z]+') FILE.sqlite.gz.age | gunzip > restored.db
    pbcopy < /dev/null      # clear the clipboard
    sqlite3 restored.db "PRAGMA integrity_check; SELECT count(*) FROM records;"
    ```
 
    The key goes from the clipboard straight to `age` through a pipe: it is never written to
-   a file or shown. `ok` and the record count mean the backup is good.
+   a file or shown. `ok` and the record count mean the backup is good. (The pattern takes both
+   kinds of key. The one this page used before, `'AGE-SECRET-KEY-[0-9A-Z]*'`, stops at the
+   `-PQ-` and gives `age` half a key.) `age-inspect FILE.sqlite.gz.age` (age 1.3+) should say
+   the file uses post-quantum encryption.
+
+   Then the same with the registry's own tool, which is what a real restore uses: from the
+   registry folder (`npm ci` once), copy the new key again, and
+
+   ```
+   read -s AGE_IDENTITY        # paste, Enter (nothing shows)
+   export AGE_IDENTITY
+   pbcopy < /dev/null
+   node restore.mjs --file ~/veilcore-check/FILE.sqlite.gz.age --to ~/veilcore-check/restored2.db
+   unset AGE_IDENTITY
+   ```
+
+   It must print the same record count and `integrity ok`.
 3. Check it is the purged database: from the registry folder,
 
    ```
@@ -119,7 +170,7 @@ unset VEILCORE_OPERATOR_TOKEN
 4. Copy the **old** private key and try it on the same file:
 
    ```
-   age -d -i <(pbpaste | grep -o 'AGE-SECRET-KEY-[0-9A-Z]*') FILE.sqlite.gz.age > /dev/null
+   age -d -i <(pbpaste | grep -oE 'AGE-SECRET-KEY-(PQ-)?1[0-9A-Z]+') FILE.sqlite.gz.age > /dev/null
    pbcopy < /dev/null
    ```
 
@@ -130,6 +181,12 @@ unset VEILCORE_OPERATOR_TOKEN
 ## 6. Destroy the old private key
 
 Only after step 5 passed.
+
+**Moving from an X25519 key to a post-quantum one:** the old key is then the only way into the
+last 30 days of restore points. Keep it until those old backups are deleted (section 9,
+step 4, 30 days on), then do this section. The exception: if the old key is the one from
+before the purge and pre-purge backups are still in the bucket, delete those files first
+(section 9, steps 2 and 3); deleting them, not the key, is what protects them.
 
 1. In the password manager, delete the **old** "VeilCore backup key" item. Then empty the
    password manager's trash ("Recently Deleted" in 1Password, "Trash" in Bitwarden), and
@@ -158,3 +215,60 @@ and the lifecycle rule remove them, but nobody can read them.
    sealing.
 3. Run the restore check (README, "Restoring, or checking a backup can be restored") with
    the new key now and then, as before.
+
+## 8. Going back (if a step above fails)
+
+Until step 6, nothing is lost: the old private key still opens every older backup, and the
+new key every newer one.
+
+- **The new key's backups don't open** (step 5 fails): set `BACKUP_AGE_RECIPIENT` back to the
+  old public key (from the old password manager item: `age-keygen -y` on a file made from
+  it, or the `# public key:` line in it), deploy, take a backup (step 4) and check it opens
+  with the old key. Then start again from section 2 with a fresh key; delete the failed new
+  key's item.
+- **The new code misbehaves**: redeploy the previous registry deployment in Railway. Older
+  code reads an `age1pq1…` key too (it only checks the `age1` start and the checksum), so
+  backups go on; but put the old public key back as well, because an older `restore.mjs`
+  can't take the new private key.
+- **Never** put the old and the new key in the variable together, as a halfway house. A file
+  sealed to both opens with the old key alone, so it is not post-quantum at all; the registry
+  refuses it.
+
+## 9. Removing old backups (housekeeping)
+
+Destroying a key stops someone who steals the key. It does nothing against someone who
+already copied a backup file and waits for X25519 to be broken. What helps is that the old
+files no longer exist. Nothing in the registry deletes backups: its bucket key can only write.
+Old files go only by the bucket's lifecycle rule or by hand.
+
+1. **The lifecycle rule.** Backblaze, Buckets, the registry bucket, Lifecycle Settings. If it
+   says "Keep all versions of the file" there is no rule, and every backup since the start is
+   still there. Set a custom rule:
+   - file name prefix `veilcore-registry/mainnet/2` (the database backups: their names start
+     with the year): days till hide 90, days till delete 1;
+   - file name prefix `veilcore-registry/mainnet/lab-results/` (the lab files, sent once
+     each, kept 180 days at the registry): days till hide 190, days till delete 1;
+   - the same two for each other network folder in the bucket (e.g. `preprod`).
+2. **Find what is old.** In the bucket's file browser, open `veilcore-registry/mainnet/`.
+   Backups from before 16 Oct 2026 have no `key-` part in their name. Backups from before the
+   purge (README, "The purge") hold every record in plain text. List them, by name and date.
+3. **Delete them.** Each is past its 30-day Object Lock by now if it is from before 3 Nov
+   2026. Turn on "Show all versions", select those files, Delete. Deleting in the browser only
+   hides a file when versions are kept: check, with all versions shown, that no version of
+   them is left (delete each version if one is). A file still under lock refuses; wait until
+   its date and do it then.
+4. **Once post-quantum backups have run for 30 days** and one has passed section 5: delete the
+   X25519 backups too (named `key-<old id>`). They hold no records in plain text, but they do
+   hold the registry's metadata (who delivered to whom, when) under the old lock. Keep the
+   newest 30 days of post-quantum backups as the restore points.
+5. **Other copies.** Railway, `veilcore-api`, Volume, Backups: delete any taken before the
+   purge (they are plain database copies). On the Mac, look for leftovers from restore checks:
+
+   ```
+   find ~ \( -name 'restored*.db' -o -name '*.sqlite.gz.age' -o -name 'veilcore-backup-key*' \) 2>/dev/null
+   ```
+
+   and delete what it lists. On the volume, `veilcore.db.before-restore-*` files from a past
+   restore are full copies too.
+6. Write down the date, and which files were deleted (names only), with the operational notes.
+

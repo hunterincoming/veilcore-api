@@ -126,7 +126,12 @@ volume's own backups with the volume. So once a day (`backup.mjs`) the registry:
    disk), and checks it opens, passes SQLite's integrity check and has a `records` table;
 2. gzips it and encrypts it with [age](https://age-encryption.org) to the operator's
    **public** key. The private key never touches the server, so whoever takes over the
-   server or the bucket gets ciphertext;
+   server or the bucket gets ciphertext. The key should be post-quantum (`age1pq1…`, made
+   with `age-keygen -pq`, age 1.3+): the file is then locked with X25519 and ML-KEM-768
+   together, so a copy taken today stays shut even if X25519 is broken later. An X25519 key
+   (`age1…`) still works. One key only: a second key in the setting is refused, because a file
+   sealed to both opens with the X25519 one alone. `GET /admin/backup` shows `recipientKind`
+   (`hybrid` or `x25519`), and the deploy log says `post-quantum hybrid` or `X25519 only`;
 3. uploads it to an S3-compatible bucket (Backblaze B2) under a new name each time
    (`veilcore-registry/<network>/<time>.key-<id>.sqlite.gz.age`), with the body signed
    and MD5-checked. `<id>` names the public key it is sealed to (the first 12 hex
@@ -163,10 +168,11 @@ an email.
 
 **Setting it up (once).**
 
-1. On the operator's own computer: `brew install age`, then
-   `age-keygen -o veilcore-backup-key.txt`. The printed `age1…` line is the public key.
-   Put the whole file in a password manager, then delete it. **Lose it and the backups
-   cannot be opened by anyone.**
+1. On the operator's own computer: `brew install age` (1.3.0 or later), then
+   `age-keygen -pq -o veilcore-backup-key.txt`. The printed `age1pq1…` line is the public
+   key (`age-keygen -y veilcore-backup-key.txt | pbcopy` copies it whole). Put the whole file
+   in a password manager, then delete it. **Lose it and the backups cannot be opened by
+   anyone.** `docs/rotate-backup-key.md` has every step, and is the way to change the key.
 2. Backblaze B2: a **private** bucket with **Object Lock on** and a default retention
    (compliance mode, 30 days): no key, ours or a thief's, can delete or overwrite a backup
    for 30 days. Then an application key for that bucket only, write-only. The key cannot
@@ -184,7 +190,7 @@ then): `restore.mjs`.** On the operator's own computer, with this repository and
 `npm ci`: download a `.sqlite.gz.age` file from the bucket, then
 
 ```
-read -s AGE_IDENTITY        # paste the private key (a note around it is fine), Enter
+read -s AGE_IDENTITY        # paste the private key (AGE-SECRET-KEY-PQ-1… or AGE-SECRET-KEY-1…; a note around it is fine), Enter
 export AGE_IDENTITY
 node restore.mjs --file FILE.sqlite.gz.age --to restored.db
 unset AGE_IDENTITY; rm restored.db

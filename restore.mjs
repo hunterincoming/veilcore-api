@@ -13,7 +13,9 @@
 //   restore, give it as BACKUP_S3_KEY_ID / BACKUP_S3_SECRET in the session, delete it after.
 //
 // The private key is read from AGE_IDENTITY (never an argument: arguments show up in the
-// process list and shell history). What is written is checked before it is used: it must
+// process list and shell history). A post-quantum key (AGE-SECRET-KEY-PQ-1…, for backups
+// sealed to an age1pq1… key) and an X25519 key (AGE-SECRET-KEY-1…) both work, and the
+// variable may hold more than one: each is tried. What is written is checked before it is used: it must
 // open, pass SQLite's integrity check and hold a records table. With --replace, the file
 // it replaces is kept beside it as <name>.before-restore-<time>, and a leftover journal or
 // WAL is moved aside too, so SQLite can't replay it into the restored file.
@@ -33,17 +35,31 @@ const Database = require('better-sqlite3');
 
 const LAB_ID = /^[A-Za-z0-9_-]{8,64}$/;
 
-/** The private key, as age wants it, from text that may carry a note around it. */
-export const identityFrom = (text) => {
-  const m = /AGE-SECRET-KEY-1[0-9A-Z]+/.exec(String(text ?? ''));
-  if (!m) throw new Error('AGE_IDENTITY holds no age private key (AGE-SECRET-KEY-1…)');
-  return m[0];
+// A post-quantum key (`age-keygen -pq`) is AGE-SECRET-KEY-PQ-1…; an X25519 key AGE-SECRET-KEY-1….
+const IDENTITY_RE = /AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]+/g;
+
+/**
+ * Every private key in text that may carry a note around it (or a whole key file, or two
+ * keys, e.g. the old and the new one around a key change). Throws if there is none.
+ */
+export const identitiesFrom = (text) => {
+  const found = [...new Set(String(text ?? '').match(IDENTITY_RE) ?? [])];
+  if (!found.length) throw new Error('AGE_IDENTITY holds no age private key (AGE-SECRET-KEY-PQ-1… or AGE-SECRET-KEY-1…)');
+  return found;
 };
 
-/** Decrypt and gunzip a backup stream into a file. */
+/** The first private key in the text (kept for callers that take one). */
+export const identityFrom = (text) => identitiesFrom(text)[0];
+
+/** Decrypt and gunzip a backup stream into a file. `identity` is one key or a list. */
 export const openBackup = async (source, identity, to) => {
   const d = new Decrypter();
-  d.addIdentity(identity);
+  for (const one of Array.isArray(identity) ? identity : [identity]) {
+    try { d.addIdentity(one); } catch {
+      // Never echo the key: say which kind failed to read.
+      throw new Error(`AGE_IDENTITY holds a private key that does not read as one (${one.startsWith('AGE-SECRET-KEY-PQ-') ? 'post-quantum' : 'X25519'}; check it was copied whole)`);
+    }
+  }
   let plain;
   try {
     plain = await d.decrypt(source);
@@ -114,7 +130,7 @@ const s3 = (env) => {
  * from `<prefix>/<network>/lab-results/` next to the object. Returns what it did.
  */
 export const restore = async ({ from, to, replace = false, labDir, env = process.env, fetchImpl = fetch, log = console.log }) => {
-  const identity = identityFrom(env.AGE_IDENTITY);
+  const identity = identitiesFrom(env.AGE_IDENTITY);
   if (existsSync(to) && !replace) throw new Error(`${to} exists: add --replace to put the backup in its place`);
   const part = `${to}.restoring-${Date.now()}`;
   try {
@@ -168,7 +184,7 @@ const main = async () => {
   if ((!file && !object) || (file && object) || !to) {
     console.error(
       'usage: node restore.mjs (--file <backup.sqlite.gz.age> | --from-bucket <object name>) --to <db file> [--replace] [--lab-results <folder>]\n' +
-        'The private key is read from AGE_IDENTITY: read -s AGE_IDENTITY; export AGE_IDENTITY',
+        'The private key (AGE-SECRET-KEY-PQ-1… or AGE-SECRET-KEY-1…) is read from AGE_IDENTITY: read -s AGE_IDENTITY; export AGE_IDENTITY',
     );
     process.exit(2);
   }
