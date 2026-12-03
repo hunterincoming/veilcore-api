@@ -34,8 +34,19 @@
 // and from GET /admin/backup and the deploy log, which backups the new key opens and which
 // only the old one did. Only the public key goes into it; it says nothing about the private.
 //
+// The key can be post-quantum (3 Dec 2026). An `age1pq1…` public key (made with
+// `age-keygen -pq`, age 1.3 or later) seals each backup with X25519 and ML-KEM-768 together
+// (age's mlkem768x25519, the X-Wing combination), so a copy taken today stays shut unless
+// both are broken: harvest-now-decrypt-later (veilcore docs/design/hybrid-encryption.md).
+// An `age1…` X25519 key still works, as before. Exactly one key, never two: a file sealed to
+// a post-quantum key AND an X25519 key opens with the X25519 key alone, which throws the
+// post-quantum lock away (the age spec says encrypters SHOULD NOT mix them; this library does
+// not stop it, so this file does, by taking one key only). Restore keeps working across the change because
+// each backup's name says which key it is sealed to, and old backups still open with the
+// old key.
+//
 // Settings (all or none; a partial set is refused, loudly, and nothing is sent):
-//   BACKUP_AGE_RECIPIENT   age1… public key
+//   BACKUP_AGE_RECIPIENT   one age public key: age1pq1… (post-quantum hybrid) or age1… (X25519)
 //   BACKUP_S3_ENDPOINT     https://s3.<region>.backblazeb2.com
 //   BACKUP_S3_BUCKET       bucket name
 //   BACKUP_S3_KEY_ID       application key id
@@ -77,6 +88,9 @@ const isLoopback = (host) => host === '127.0.0.1' || host === 'localhost' || hos
 const BUCKET_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/i;
 const PREFIX_RE = /^[a-z0-9][a-z0-9._-]{0,62}$/i;
 
+/** Which kind of lock a public key gives: 'hybrid' (X25519 + ML-KEM-768) or 'x25519'. */
+export const recipientKind = (recipient) => (String(recipient).trim().startsWith('age1pq1') ? 'hybrid' : 'x25519');
+
 /** A short, public name for an age public key: the first 12 hex of its SHA-256. */
 export const recipientId = (recipient) => createHash('sha256').update(String(recipient).trim(), 'utf8').digest('hex').slice(0, 12);
 
@@ -96,8 +110,20 @@ export const backupConfig = (env) => {
   if (/^AGE-SECRET-KEY-/i.test(recipient)) {
     return { on: false, problem: 'BACKUP_AGE_RECIPIENT holds a PRIVATE key. Remove it from the settings now, and set the public key (age1…) instead' };
   }
-  if (!/^age1[0-9a-z]{20,}$/.test(recipient)) return { on: false, problem: 'BACKUP_AGE_RECIPIENT is not an age public key (age1…)' };
-  // The checksum too: a one-letter typo would otherwise pass here and fail every hour.
+  // A post-quantum key is about 2,000 characters: a field that wrapped it, or two keys pasted
+  // together, leaves a space or line break inside. Say so, rather than "not a key".
+  if (/\s|,/.test(recipient)) {
+    return { on: false, problem: 'BACKUP_AGE_RECIPIENT must be exactly one public key on one line, with no spaces, commas or line breaks (copy it again)' };
+  }
+  if (!/^age1[0-9a-z]{20,}$/.test(recipient)) return { on: false, problem: 'BACKUP_AGE_RECIPIENT is not an age public key (age1pq1… or age1…)' };
+  // Tag keys (age1tag1…, age1tagpq1…) live on a hardware token through a plugin that
+  // restore.mjs can't use: a backup sealed to one could only be opened with that token.
+  if (/^age1tag/.test(recipient)) {
+    return { on: false, problem: 'BACKUP_AGE_RECIPIENT is a hardware-token key (age1tag…); use a key made with age-keygen -pq (age1pq1…)' };
+  }
+  // The checksum too: a one-letter typo would otherwise pass here and fail every hour. For a
+  // post-quantum key this also checks it decodes to the 1,216 bytes an ML-KEM-768 + X25519
+  // key is, so a key cut short in the copy is refused here.
   try { new Encrypter().addRecipient(recipient); } catch {
     return { on: false, problem: 'BACKUP_AGE_RECIPIENT is not a valid age public key (check it was copied exactly)' };
   }
@@ -132,6 +158,7 @@ export const backupConfig = (env) => {
     on: true,
     recipient,
     recipientId: recipientId(recipient),
+    recipientKind: recipientKind(recipient),
     endpoint: `${url.protocol}//${url.host}`,
     bucket,
     region,
@@ -316,6 +343,8 @@ export const startBackups = ({ db, labDir = null, env = process.env, log = conso
     labFilesFailed: 0,
     // Which public key backups are sealed to now, by recipientId (never the key itself).
     recipientId: cfg.on ? cfg.recipientId : null,
+    // 'hybrid' (post-quantum) or 'x25519'. Public: it says which lock, not the key.
+    recipientKind: cfg.on ? cfg.recipientKind : null,
     consecutiveFailures: 0,
     nextAt: null,
   };
@@ -390,7 +419,7 @@ export const startBackups = ({ db, labDir = null, env = process.env, log = conso
   };
 
   const startedAt = Date.now();
-  log(`backup: on, to ${cfg.endpoint}/${cfg.bucket}/${cfg.prefix}/${cfg.network}/, sealed to key ${cfg.recipientId}, every ${cfg.everyMs / 3600_000} h; first in ${Math.round(firstRunMs / 60_000)} min`);
+  log(`backup: on, to ${cfg.endpoint}/${cfg.bucket}/${cfg.prefix}/${cfg.network}/, sealed to key ${cfg.recipientId} (${cfg.recipientKind === 'hybrid' ? 'post-quantum hybrid' : 'X25519 only'}), every ${cfg.everyMs / 3600_000} h; first in ${Math.round(firstRunMs / 60_000)} min`);
   schedule(firstRunMs);
   return {
     // overdue: no success for two whole periods since the later of the start and the last
