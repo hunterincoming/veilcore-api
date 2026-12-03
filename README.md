@@ -212,15 +212,20 @@ database):
    the container runs with the volume mounted but the registry is not writing to it.
 2. Backblaze: make a READ-only application key for the bucket (the service's own key can
    only write). Delete it when this is done.
-3. `railway ssh` into the container, `cd /app`, then (paste only one line at each prompt:
-   the private key line from the password item's Password field, not the whole note):
+3. `railway ssh` into the container, then `bash` (the reads below need it) and `cd /app`.
+   Run the lines below one at a time, not pasted as a block. At each `read`, paste one line
+   and press Enter: first the backup's full name, copied from the Backblaze file browser
+   (it starts `veilcore-registry/mainnet/` and ends `.sqlite.gz.age`; not secret, so it
+   shows); then the private key line from the password item's Password field (not the whole
+   note); then the read key's id and its secret.
    ```
-   read -s AGE_IDENTITY; export AGE_IDENTITY
-   read -s BACKUP_S3_KEY_ID; export BACKUP_S3_KEY_ID
-   read -s BACKUP_S3_SECRET; export BACKUP_S3_SECRET
-   node restore.mjs --from-bucket veilcore-registry/mainnet/<time>.key-<id>.sqlite.gz.age \
+   read -r BACKUP_OBJECT
+   read -rs AGE_IDENTITY; export AGE_IDENTITY
+   read -rs BACKUP_S3_KEY_ID; export BACKUP_S3_KEY_ID
+   read -rs BACKUP_S3_SECRET; export BACKUP_S3_SECRET
+   node restore.mjs --from-bucket "$BACKUP_OBJECT" \
      --to /data/veilcore.db --replace --lab-results /data/lab-results
-   unset AGE_IDENTITY BACKUP_S3_KEY_ID BACKUP_S3_SECRET
+   unset AGE_IDENTITY BACKUP_S3_KEY_ID BACKUP_S3_SECRET BACKUP_OBJECT
    ```
    (the endpoint and bucket are already in the service's variables). The file it replaces
    is kept beside it as `veilcore.db.before-restore-<time>`, and a leftover journal is
