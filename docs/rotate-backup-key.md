@@ -58,9 +58,21 @@ It prints `Public key: age1pq1...`, a very long line. That is the **public** key
 to copy, but don't copy it from the screen (it is easy to miss a piece). The private key is
 only in the file. Now:
 
-1. Open the file (`open -e ~/veilcore-key-tmp/new-backup-key.txt`), copy all of it into a
-   **new** password manager item named e.g. "VeilCore backup key PQ (from <today's date>)".
-   Keep the old item for now. The private key line is short (`AGE-SECRET-KEY-PQ-1…`, 77
+1. Make a **new** Apple Passwords item, named e.g. "VeilCore backup key PQ" with today's
+   date. Keep the old item for now. Fill it from the file without opening it in an editor:
+
+   ```
+   grep -oE 'AGE-SECRET-KEY-(PQ-)?1[0-9A-Z]+' ~/veilcore-key-tmp/new-backup-key.txt | tr -d '\n' | pbcopy
+   ```
+
+   Paste into the item's **Password** field (the private key line only). Then
+
+   ```
+   pbcopy < ~/veilcore-key-tmp/new-backup-key.txt
+   ```
+
+   and paste into the item's **Notes** (the whole file, with its date and public key). Save,
+   then `pbcopy < /dev/null`. The private key line is short (`AGE-SECRET-KEY-PQ-1…`, 77
    characters): also write it on paper, check it letter by letter, and keep the sheet with
    the maintenance key's paper copy. Lose every copy and no one can open the new backups.
 2. Copy the public key to the clipboard straight from the file, for step 3:
@@ -69,9 +81,8 @@ only in the file. Now:
    age-keygen -y ~/veilcore-key-tmp/new-backup-key.txt | tr -d '\n' | pbcopy
    ```
 
-3. Only after the password manager item is saved (open it and check the line starts
-   `AGE-SECRET-KEY-PQ-1`): delete the file and the folder, and close the text editor window
-   without saving:
+3. Only after the password manager item is saved (open it and check the Password field
+   starts `AGE-SECRET-KEY-PQ-1`): delete the file and the folder:
 
    ```
    rm -r ~/veilcore-key-tmp
@@ -98,9 +109,16 @@ key). Check the deploy that has it is live first.
    Then clear the clipboard: `pbcopy < /dev/null`.
 3. In the deploy log, the line `backup: on, to ..., sealed to key <id> (post-quantum hybrid), ...`
    must show that id. If it shows `BACKUP: ...` with a reason instead (not a valid age public
-   key, must be exactly one public key on one line), the key was copied wrongly: copy it again
-   from the password manager item with `age-keygen -y`, as in section 2, fix the variable and
-   deploy again. No backups are made while it says that.
+   key, must be exactly one public key on one line), the key was copied wrongly. Copy the new
+   item's Password field from Apple Passwords, then make the public key again from it, with no
+   file:
+
+   ```
+   pbpaste | grep -oE 'AGE-SECRET-KEY-(PQ-)?1[0-9A-Z]+' | age-keygen -y | tr -d '\n' | pbcopy
+   ```
+
+   Paste that into the variable, deploy again, then `pbcopy < /dev/null`. No backups are made
+   while it says that.
 
 ## 4. Take a fresh backup now
 
@@ -113,8 +131,8 @@ printf 'x-operator-token: %s\n' "$VEILCORE_OPERATOR_TOKEN" \
   | curl -sS -X POST -H @- https://veilcore-api-production.up.railway.app/admin/backup
 ```
 
-The answer is `{"ok":true,"object":".../<time>.key-<id>.sqlite.gz.age","records":...}`. The
-`key-<id>` must be the new id from step 3. (For the test registry, use its address instead.)
+The answer is `{"ok":true,"object":"veilcore-registry/mainnet/2026-….key-….sqlite.gz.age","records":…}`.
+The 12 characters after `key-` must be the new id from step 3. (For the test registry, use its address instead.)
 
 Check the status says the same:
 
@@ -122,19 +140,29 @@ Check the status says the same:
 printf 'x-operator-token: %s\n' "$VEILCORE_OPERATOR_TOKEN" \
   | curl -sS -H @- https://veilcore-api-production.up.railway.app/admin/backup
 unset VEILCORE_OPERATOR_TOKEN
+pbcopy < /dev/null      # clear the clipboard: the token was on it
 ```
 
 `recipientId` is the new id, `recipientKind` is `hybrid`, `lastError` is `null`.
 
 ## 5. Check the new backup opens with the new key, and not with the old one
 
-1. Download that file from the Backblaze bucket page into an empty folder, e.g.
-   `~/veilcore-check` (`mkdir -m 700 ~/veilcore-check`). Call it `FILE.sqlite.gz.age` below.
-2. Copy the **new** private key from the password manager, then, in that folder:
+1. Make an empty folder, `mkdir -m 700 ~/veilcore-check`, and download that one backup file
+   from the Backblaze bucket page into it (only that file). Then point `F` at it, so no file
+   name has to be typed:
+
+   ```
+   F=$(ls ~/veilcore-check/*.sqlite.gz.age)
+   echo "$F"
+   ```
+
+   It must print one path. (Run the commands below in the same Terminal window, so `F` is
+   still set.)
+2. Copy the **new** private key from Apple Passwords (the item's Password field), then:
 
    ```
    cd ~/veilcore-check
-   age -d -i <(pbpaste | grep -oE 'AGE-SECRET-KEY-(PQ-)?1[0-9A-Z]+') FILE.sqlite.gz.age | gunzip > restored.db
+   age -d -i <(pbpaste | grep -oE 'AGE-SECRET-KEY-(PQ-)?1[0-9A-Z]+') "$F" | gunzip > restored.db
    pbcopy < /dev/null      # clear the clipboard
    sqlite3 restored.db "PRAGMA integrity_check; SELECT count(*) FROM records;"
    ```
@@ -142,21 +170,23 @@ unset VEILCORE_OPERATOR_TOKEN
    The key goes from the clipboard straight to `age` through a pipe: it is never written to
    a file or shown. `ok` and the record count mean the backup is good. (The pattern takes both
    kinds of key. The one this page used before, `'AGE-SECRET-KEY-[0-9A-Z]*'`, stops at the
-   `-PQ-` and gives `age` half a key.) `age-inspect FILE.sqlite.gz.age` (age 1.3+, if installed) should say
-   the file uses post-quantum encryption.
+   `-PQ-` and gives `age` half a key.) `age-inspect "$F"` should say the file uses
+   post-quantum encryption.
 
-   Then the same with the registry's own tool, which is what a real restore uses: from the
-   registry folder (`npm ci` once), copy the new key again, and
+   Then the same with the registry's own tool, which is what a real restore uses. Copy the
+   new key again (Password field), and from the registry folder (`npm ci` once):
 
    ```
-   read -s AGE_IDENTITY        # paste, Enter (nothing shows)
-   export AGE_IDENTITY
+   export AGE_IDENTITY="$(pbpaste)"
    pbcopy < /dev/null
-   node restore.mjs --file ~/veilcore-check/FILE.sqlite.gz.age --to ~/veilcore-check/restored2.db
+   node restore.mjs --file "$F" --to ~/veilcore-check/restored2.db
    unset AGE_IDENTITY
    ```
 
-   It must print the same record count and `integrity ok`.
+   The key goes from the clipboard into the variable without being typed or shown, and never
+   into the shell history. (Don't paste a key at a `read` prompt: if more than one line is
+   pasted, `read` takes the first and the shell runs the rest as commands, which puts the key
+   in `~/.zsh_history`.) It must print the same record count and `integrity ok`.
 3. Check it is the purged database: from the registry folder,
 
    ```
@@ -170,7 +200,7 @@ unset VEILCORE_OPERATOR_TOKEN
 4. Copy the **old** private key and try it on the same file:
 
    ```
-   age -d -i <(pbpaste | grep -oE 'AGE-SECRET-KEY-(PQ-)?1[0-9A-Z]+') FILE.sqlite.gz.age > /dev/null
+   age -d -i <(pbpaste | grep -oE 'AGE-SECRET-KEY-(PQ-)?1[0-9A-Z]+') "$F" > /dev/null
    pbcopy < /dev/null
    ```
 
@@ -188,16 +218,15 @@ step 4, 30 days on), then do this section. The exception: if the old key is the 
 before the purge and pre-purge backups are still in the bucket, delete those files first
 (section 9, steps 2 and 3); deleting them, not the key, is what protects them.
 
-1. In the password manager, delete the **old** "VeilCore backup key" item. Then empty the
-   password manager's trash ("Recently Deleted" in 1Password, "Trash" in Bitwarden), and
-   delete any older versions of the item if the manager keeps item history.
+1. In Apple Passwords, delete the **old** "VeilCore backup key" item. Then open
+   **Recently Deleted** in Apple Passwords and delete it there too, so it is gone for good.
 2. Look for copies on this computer and delete them:
 
    ```
    find ~ -name 'veilcore-backup-key*' -o -name 'restored.db' 2>/dev/null
    ```
 
-   Delete what it lists (`rm <path>`), and empty the Bin.
+   Delete each file it lists (drag it to the Bin in Finder), and empty the Bin.
 3. Any other copy (printed, on a USB stick, in another password manager, sent to someone):
    destroy it. Ask anyone who was given it to delete theirs.
 4. Railway: if the service's volume has Railway backups (service, Volume, Backups), delete
@@ -222,8 +251,13 @@ Until step 6, nothing is lost: the old private key still opens every older backu
 new key every newer one.
 
 - **The new key's backups don't open** (step 5 fails): set `BACKUP_AGE_RECIPIENT` back to the
-  old public key (from the old password manager item: `age-keygen -y` on a file made from
-  it, or the `# public key:` line in it), deploy, take a backup (step 4) and check it opens
+  old public key. Copy the old item's key from Apple Passwords, then, with no file:
+
+  ```
+  pbpaste | grep -oE 'AGE-SECRET-KEY-(PQ-)?1[0-9A-Z]+' | age-keygen -y | tr -d '\n' | pbcopy
+  ```
+
+  Paste that into the variable, `pbcopy < /dev/null`, deploy, take a backup (step 4) and check it opens
   with the old key. Then start again from section 2 with a fresh key; delete the failed new
   key's item.
 - **The new code misbehaves**: redeploy the previous registry deployment in Railway. Older

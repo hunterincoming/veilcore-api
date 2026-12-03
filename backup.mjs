@@ -40,8 +40,8 @@
 // both are broken: harvest-now-decrypt-later (veilcore docs/design/hybrid-encryption.md).
 // An `age1…` X25519 key still works, as before. Exactly one key, never two: a file sealed to
 // a post-quantum key AND an X25519 key opens with the X25519 key alone, which throws the
-// post-quantum lock away (the age spec forbids the mix; this library does not stop it, so
-// this file does, by taking one key only). Restore keeps working across the change because
+// post-quantum lock away (the age spec says encrypters SHOULD NOT mix them; this library does
+// not stop it, so this file does, by taking one key only). Restore keeps working across the change because
 // each backup's name says which key it is sealed to, and old backups still open with the
 // old key.
 //

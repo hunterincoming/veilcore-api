@@ -187,17 +187,23 @@ an email.
 
 **Restoring, or checking a backup can be restored (do this after setup, and now and
 then): `restore.mjs`.** On the operator's own computer, with this repository and
-`npm ci`: download a `.sqlite.gz.age` file from the bucket, then
+`npm ci`: download one `.sqlite.gz.age` file from the bucket into an empty folder
+`~/veilcore-check` (`mkdir -m 700 ~/veilcore-check`), copy the private key from the password
+manager (the item's Password field holds the `AGE-SECRET-KEY-PQ-1…` or `AGE-SECRET-KEY-1…`
+line; a whole key file with notes around it works too), then
 
 ```
-read -s AGE_IDENTITY        # paste the private key (AGE-SECRET-KEY-PQ-1… or AGE-SECRET-KEY-1…; a note around it is fine), Enter
-export AGE_IDENTITY
-node restore.mjs --file FILE.sqlite.gz.age --to restored.db
-unset AGE_IDENTITY; rm restored.db
+F=$(ls ~/veilcore-check/*.sqlite.gz.age)
+export AGE_IDENTITY="$(pbpaste)"
+pbcopy < /dev/null
+node restore.mjs --file "$F" --to ~/veilcore-check/restored.db
+unset AGE_IDENTITY; rm -r ~/veilcore-check
 ```
 
-It prints the record count and `integrity ok`, or `NOT RESTORED` and why. The key is read
-from the environment, never an argument, so it stays out of the shell history.
+It prints the record count and `integrity ok`, or `NOT RESTORED` and why. The key goes from
+the clipboard into the environment, never an argument or a typed line, so it stays out of
+the shell history. (Don't paste a key at a `read` prompt: a pasted note of several lines
+makes the shell run the extra lines as commands, which saves the key in the history.)
 
 **Putting a backup back into service** (only after a real loss; it replaces the live
 database):
@@ -206,7 +212,8 @@ database):
    the container runs with the volume mounted but the registry is not writing to it.
 2. Backblaze: make a READ-only application key for the bucket (the service's own key can
    only write). Delete it when this is done.
-3. `railway ssh` into the container, `cd /app`, then:
+3. `railway ssh` into the container, `cd /app`, then (paste only one line at each prompt:
+   the private key line from the password item's Password field, not the whole note):
    ```
    read -s AGE_IDENTITY; export AGE_IDENTITY
    read -s BACKUP_S3_KEY_ID; export BACKUP_S3_KEY_ID
