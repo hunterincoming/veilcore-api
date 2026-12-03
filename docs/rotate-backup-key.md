@@ -142,7 +142,7 @@ unset VEILCORE_OPERATOR_TOKEN
    The key goes from the clipboard straight to `age` through a pipe: it is never written to
    a file or shown. `ok` and the record count mean the backup is good. (The pattern takes both
    kinds of key. The one this page used before, `'AGE-SECRET-KEY-[0-9A-Z]*'`, stops at the
-   `-PQ-` and gives `age` half a key.) `age-inspect FILE.sqlite.gz.age` (age 1.3+) should say
+   `-PQ-` and gives `age` half a key.) `age-inspect FILE.sqlite.gz.age` (age 1.3+, if installed) should say
    the file uses post-quantum encryption.
 
    Then the same with the registry's own tool, which is what a real restore uses: from the
