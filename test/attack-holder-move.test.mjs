@@ -157,18 +157,22 @@ test('ATTACK 2: the leaver changes a record and drops its grant; the reversal pu
   assert.ok(v.json.disclosed.includes('own'), JSON.stringify(v.json.disclosed));
 });
 
-test('ATTACK 3: during the hold after a reversal, the old key (the leaver has it too) can neither read nor delete', async () => {
+test('ATTACK 3: during the hold after a reversal, the old key (the leaver has it too) can read what it could already open, but not delete', async () => {
   const { holder: old, vault: oldVault, records } = await holderWith(3, 'ATK3');
   const assoc = key(); await stageAll(old, oldVault, assoc, randomBytes(32));
   const leaver = key();
   await stageAll(old, oldVault, leaver, randomBytes(32));
   assert.equal((await call('POST', '/api/holder/move', old, { to: leaver })).status, 200);
   assert.equal((await reverse({ from: storedHolderKey(old), allowTo: storedHolderKey(assoc) })).status, 200);
+  // Reads go through (third review): the association's site needs them to seal everything again,
+  // and they show the leaver nothing new: the same rows, sealed with the vault key they have.
   const r = await call('GET', '/api/records', old);
-  assert.equal(r.status, 423);
-  assert.equal(r.json.code, 'on-hold');
+  assert.equal(r.status, 200);
+  assert.equal(r.json.length, 3);
+  assert.ok(r.json.every((x) => openForTest(x, oldVault)));
   const d = await call('DELETE', '/api/records', old, { ids: records.map((x) => x.id) });
   assert.equal(d.status, 423);
+  assert.equal(d.json.code, 'on-hold');
   const other = await call('PUT', '/api/holder/move', old, { to: key(), kind: 'records', rows: [] });
   assert.equal(other.status, 423);
   const done = await call('POST', '/api/holder/move', old, { to: assoc });
@@ -195,11 +199,11 @@ test('ATTACK 4: a leaked operator token against a rightful move: allowTo require
   assert.equal((await call('POST', `/admin/holder/move/reverse/${asked.json.id}/cancel`, undefined, {}, asOperator)).status, 200);
   assert.ok(!(await call('GET', '/alerts')).json.problems.includes('key-reversal-pending'));
   // Not noticed: carried out. The association's new record is quarantined, not deleted, and the
-  // old key (the attacker's) can't read anything during the hold.
+  // old key (the attacker's) can't change anything during the hold.
   const done = await reverse({ from: storedHolderKey(old), allowTo: storedHolderKey(attacker) });
   assert.equal(done.status, 200, JSON.stringify(done.json));
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM holder_move_quarantine WHERE json_extract(row_json, '$.id') = 'ATK4-NEW'").get().n, 1);
-  assert.equal((await call('GET', '/api/records', old)).status, 423);
+  assert.equal((await call('DELETE', '/api/records', old, { ids: ['ATK4-NEW'] })).status, 423);
   // The log has every step and can't be edited.
   const actions = db.prepare('SELECT action FROM holder_move_log WHERE from_key = ? OR to_key = ? ORDER BY seq').all(storedHolderKey(assoc), storedHolderKey(assoc)).map((r) => r.action);
   assert.deepEqual(actions, ['move', 'reverse-requested', 'reverse-cancelled', 'reverse-requested', 'reverse']);
@@ -232,8 +236,17 @@ test('ATTACK 6: a hold that ends before the association finishes: the leaver can
   assert.equal((await call('PUT', '/api/holder/move', old, { to: l2, kind: 'records', rows: [] })).status, 423);
   db.prepare('UPDATE holder_move_holds SET until = ? WHERE from_key = ?').run(Date.now() - 1, storedHolderKey(old));
   await stageAll(old, oldVault, l2, randomBytes(32));
-  assert.equal((await call('POST', '/api/holder/move', old, { to: l2 })).status, 200);
-  const second = await reverse({ from: storedHolderKey(old), allowTo: storedHolderKey(assoc) });
-  assert.equal(second.status, 200, JSON.stringify(second.json));
-  assert.equal((await call('POST', '/api/holder/move', old, { to: assoc })).status, 200);
+  // Straight after the hold: refused for a day (third review), so the leaver can't grab it at once.
+  assert.equal((await call('POST', '/api/holder/move', old, { to: l2 })).json.code, 'move-too-soon');
+  // After that day it can happen, and it can be reversed again.
+  const realNow = Date.now;
+  Date.now = () => realNow() + 25 * 3600_000;
+  try {
+    assert.equal((await call('POST', '/api/holder/move', old, { to: l2 })).status, 200);
+    const second = await reverse({ from: storedHolderKey(old), allowTo: storedHolderKey(assoc) });
+    assert.equal(second.status, 200, JSON.stringify(second.json));
+    assert.equal((await call('POST', '/api/holder/move', old, { to: assoc })).status, 200);
+  } finally {
+    Date.now = realNow;
+  }
 });

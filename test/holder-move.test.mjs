@@ -355,9 +355,12 @@ test('B1: a hijacked change is reversed in two steps, held for the rightful new 
 
   // The leaver's key opens nothing; the old key, during the hold, may only finish the change to allowTo.
   assert.equal((await call('GET', '/api/records', leaver)).json.code, 'key-changed');
-  const read = await call('GET', '/api/records', old);
-  assert.equal(read.status, 423);
-  assert.equal(read.json.code, 'on-hold');
+  // Reading what it could already open goes through (third review: the site needs it to seal
+  // everything again); a write does not.
+  assert.equal((await call('GET', '/api/records', old)).status, 200);
+  const write = await call('DELETE', '/api/records', old, { ids: [records[0].id] });
+  assert.equal(write.status, 423);
+  assert.equal(write.json.code, 'on-hold');
   const other = await call('POST', '/api/holder/move', old, { to: key() });
   assert.equal(other.status, 423);
   const done = await call('POST', '/api/holder/move', old, { to: association });

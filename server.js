@@ -151,11 +151,15 @@ migrateHolderKeys(db);
 setupFingerprintHolders(db, asStoredKey);
 const firstHolderOf = db.prepare('SELECT holder_key, first_at FROM fingerprint_holders WHERE fingerprint = ?');
 const holderMove = createHolderMove(db);
+// What a change of keys keeps only for a while (staged boxes, snapshots, quarantine) goes when its
+// time is up, whether or not anyone changes keys again (holder-move.js sweep).
+try { holderMove.sweep(); } catch (e) { console.error('holder move sweep failed:', e.message); }
+setInterval(() => { try { holderMove.sweep(); } catch (e) { console.error('holder move sweep failed:', e.message); } }, 3_600_000).unref();
 // Ids a holder deleted stay deleted (tombstones.js): no save, dating row or restore brings one back.
 const { setupTombstones } = require('./tombstones.js');
 // How close an anchor and a deletion can be before /verify says their order is unknown: the
-// anchor skew allowed in lineage/batches.mjs (ANCHOR_CLOCK_SKEW_MS) plus the minute deletedAt
-// is rounded to.
+// anchor skew allowed in lineage/batches.mjs (ANCHOR_CLOCK_SKEW_MS) plus a minute. The order is
+// worked out here from the exact deletion time; the page is told only the day (/verify/:id).
 const DELETION_ORDER_WINDOW_MS = 5 * 60_000 + 60_000;
 const tombstones = setupTombstones(db);
 /**
@@ -620,7 +624,8 @@ app.use((req, res, next) => {
     return res.status(410).json(holderMove.KEY_CHANGED);
   }
   // Held after a reversal (holder-move.js): the old key, which someone else may also hold, may
-  // only finish the change of keys its rightful holder named. Nothing else, reads included.
+  // only finish the change of keys its rightful holder named: read its records and licences to
+  // seal them again, and stage for and move to that one key. Nothing else.
   if (given !== undefined && given.trim() !== '') {
     const held = holderMove.holdRefusal(storedHolderKey(given.trim()), { method: req.method, path: req.path, body: req.body, movePath: HOLDER_MOVE_PATH });
     if (held) return res.status(423).json(held);
@@ -2887,17 +2892,20 @@ app.get('/verify/:id', (req, res) => {
     const evidence = batches && gone.fingerprint ? batches.evidenceFor(gone.fingerprint) : null;
     const proof = evidence?.proof ?? null;
     // The proof code is public (it is what a check link carries), so a page can tie its link
-    // to this record before it reports any date. The time is to the minute: enough to read.
+    // to this record before it reports any date. The deletion is given to the day, like the
+    // first-seen date (round 3 review): to the minute it told a stranger when the holder was
+    // at work. Before or after the anchor and the batch is still worked out here, exactly.
     const anchoredAt = proof?.anchor ? Date.parse(proof.anchor.anchoredAt) : NaN;
-    // anchoredAt is the operator's report and may be off by the anchor skew, and deletedAt is
-    // given to the minute: inside that window, before or after can't be told.
+    // anchoredAt is the operator's report and may be off by the anchor skew: inside that
+    // window, before or after can't be told.
     const window = DELETION_ORDER_WINDOW_MS;
     const sealedAt = evidence?.batch ? Date.parse(evidence.batch.sealedAt) : NaN;
     return res.status(404).json({
       found: false,
       deleted: true,
       deletedBy: 'record-holder',
-      deletedAt: new Date(Math.floor(gone.deleted_at / 60_000) * 60_000).toISOString(),
+      deletedAt: new Date(Math.floor(gone.deleted_at / DAY_MS) * DAY_MS).toISOString(),
+      deletedAtPrecision: 'day',
       ...(gone.fingerprint ? { recordFingerprint: gone.fingerprint } : {}),
       anchored: Boolean(proof && proof.anchor),
       ...(proof && proof.anchor

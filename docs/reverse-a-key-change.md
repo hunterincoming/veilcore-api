@@ -10,11 +10,14 @@ the new key it was changing to. Neither code is a key, and neither can be used a
 **What the registry keeps for this** (`holder-move.js`):
 - a snapshot of every row each move moved, in every table that names a holder (records with their
   dates and fingerprints, licences, grants, notices, deliveries, deleted-record markers, the
-  first holder of each proof code), kept 14 days;
-- staging per new key, so the association's own staged change is still there after the leaver's
-  move;
-- an append-only log of every move, reversal request, reversal and hold change. It is part of
-  the database, so it is in every backup.
+  first holder of each proof code), kept 14 days. Sealed rows stay sealed. A record deleted after
+  the move stays in the snapshot until the 14 days end, so a reversal can bring it back;
+- staging per new key: staging for one new key never touches another's. If the association had
+  staged its change before the leaver moved, those staged rows are kept 7 days. Often it hadn't
+  (the leaver moved first), and its site stages everything again after the reversal;
+- an append-only log of every move, reversal request, reversal and hold change, with the
+  operator's notes. It is part of the database, so it is in every backup, and it is kept for
+  good.
 
 ## 1. Establish who the rightful holder is
 
@@ -47,9 +50,12 @@ POST /admin/holder/move/reverse
   "note": "<who asked, how it was confirmed, ticket reference>" }
 ```
 
-`allowTo` and `note` are required. This only **asks**: nothing changes, and `/alerts` shows
-`key-reversal-pending` until it is confirmed or cancelled, so a reversal can't be done quietly
-with a leaked operator token. The answer gives an `id` and the earliest time to confirm.
+`allowTo` and `note` are required. The note is kept for good in the log: write who asked by role,
+how it was confirmed and a ticket reference, not phone numbers or other personal details. This
+only **asks**: nothing changes, and `/alerts` shows `key-reversal-pending` until it is confirmed
+or cancelled, so a reversal can't be done quietly with a leaked operator token. The answer gives
+an `id` and the earliest time to confirm. Meanwhile the leaver's key can't move the records on
+(`423 on-hold`).
 
 At least an hour later (and within 72 hours), after checking once more:
 
@@ -62,7 +68,14 @@ Or drop it with `POST /admin/holder/move/reverse/<id>/cancel`.
 What confirming does:
 - Every row the leaver's key holds, in every table, goes into quarantine
   (`holder_move_quarantine`). That includes records they changed or made after the move, and
-  the markers of records they deleted. Nothing is deleted outright.
+  the markers of records they deleted. Nothing is deleted outright; the quarantine is deleted 30
+  days after the reversal.
+- Except deliveries between the leaver's key and someone else, made after the move. They stay
+  where they are, for the other party: a delivery someone sent that the leaver took stays taken
+  (the material went to them, and the sender's record says so; reopening it would let it be
+  taken twice), and one the leaver sent that someone took stays theirs. Counted as
+  `keptForOthers`. A delivery the leaver offered that nobody took goes into quarantine, so it
+  can't be taken any more.
 - The snapshot goes back as it was at the move: the same records, sealed with the old vault key,
   with their original fingerprints and first-seen dates, licences, grants and notices. Records
   the leaver deleted come back.
@@ -70,9 +83,13 @@ What confirming does:
   place someone else has taken since; `quarantinedRows`; and records and licences at the move
   and now. Check them.
 - The leaver's key is retired.
-- For `holdHours` (72 by default, 720 at most), the old key is refused everywhere (`423 on-hold`,
-  reads included), except to stage for and move to `allowTo`. The leaver still holds the old key,
-  and this is what stops them using it.
+- For `holdHours` (72 by default, 720 at most), the old key is refused everywhere (`423 on-hold`)
+  except to read its records and licences, and to stage for and move to `allowTo`. The association's site needs the reads to seal everything again for its new key.
+  They show the leaver nothing new: the leaver has the old vault key, and nothing can be added
+  under the old key during the hold. The move to `allowTo` goes through even if `allowTo` already
+  holds records (a device that took the new backup may have saved some).
+- For a day after the hold ends, the old key can still move only to `allowTo` (`429
+  move-too-soon`), so the leaver can't take the records again the moment the hold ends.
 - `409 moved-again`: the rows moved on from the leaver's key. Reverse that later move first. A
   key can't move on within 24 hours of receiving a move.
 
@@ -83,9 +100,8 @@ it ends: `POST /admin/holder/move/hold { from, allowTo, holdHours?, note }`. It'
 
 - It can't take back what the leaver read or copied while they had access.
 - What the leaver did that isn't held under a key is not undone. That covers messages sent on
-  deal channels, signatures made with a lab key, and things done on chain. Deliveries they sent
-  from their key go into quarantine with everything else; the recipient may already have
-  claimed them.
+  deal channels, signatures made with a lab key, and things done on chain. Deliveries with other
+  people stay with them (above).
 - A row whose place was taken since (for example, someone else stored that record id after the
   leaver deleted it) is not put back. It's counted under `notRestored`.
 - On-chain record secrets aren't touched by any of this.

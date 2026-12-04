@@ -732,10 +732,12 @@ save whose correction link (`supersedes`, `supersededBy`) newly names a deleted 
 with `code: "links-deleted"` and `field`: the row itself is live. A proof code not yet in a
 batch is never batched: a row deleted or changed while a batch is being built is left out and
 the tree built again from the rest (`leftOutWhileSealing`). `GET /verify/:id` answers 404 with
-`{ found: false, deleted: true, deletedBy: "record-holder", deletedAt, recordFingerprint?,
-anchored, anchor?, anchoredRelativeToDeletion?, sealedRelativeToDeletion? }`: `deletedAt` is to
-the minute; the proof code lets a check page tie its link to the record before reporting a
-date. `anchoredRelativeToDeletion` is `before` or `after` only outside the anchor skew plus that
+`{ found: false, deleted: true, deletedBy: "record-holder", deletedAt, deletedAtPrecision,
+recordFingerprint?, anchored, anchor?, anchoredRelativeToDeletion?, sealedRelativeToDeletion? }`:
+`deletedAt` is the UTC day (`deletedAtPrecision: "day"`, since 4 Dec 2026; it was to the minute,
+which told a stranger when the holder was at work); the proof code lets a check page tie its
+link to the record before reporting a date. The two comparisons below use the exact deletion
+time. `anchoredRelativeToDeletion` is `before` or `after` only outside the anchor skew plus a
 minute (otherwise `unknown`), since the anchor time is the operator's report;
 `sealedRelativeToDeletion` compares two times on this registry's own clock. `/health` lists
 `record-tombstones-v1`.
@@ -971,7 +973,12 @@ after the #, which never reaches this registry.
   record's id find the record's key stamp on chain by its time. The holder's own export and
   evidence bundle keep the exact time. This narrows the time to the hour, not the day: the
   record's batch (`/proof/:fingerprint`, public by the proof code) carries the batch's sealing
-  time, and batches are sealed about hourly.
+  time, and batches are sealed about hourly. The same proof also says roughly how big the batch
+  was: its path has one step per level of the tree, so its length is about log2 of the number of
+  records in the batch, and an empty path means the record was alone in it. Not padded: padding
+  the path, or filling batches with dummy entries, changes the proof format of SPEC section 5
+  that the SDK, the mirror and every published checker verify, and it can't change proofs
+  already published. That is a spec change of its own.
 - `disclosed` is **always present**: the granted keys in this response, in the **older**
   names (`own`, `dna`, `lineage`, `sealed`, `parents`, `method`), which is what the verify
   page reads. A granted field is present if and only if its key is listed. An absent field
@@ -1059,8 +1066,17 @@ Whoever holds the old key can change keys, including someone who should have los
   goes into quarantine.
 - The old key is then held: it's refused everywhere except to finish the change to the named new
   key.
+- While a reversal waits, the key that received the move can't move on (`423 on-hold`).
+- The old key is held after a reversal: it may read its records and licences, and stage for and
+  move to the named new key, which may already hold rows; nothing else. For a day after the hold ends it can move only to that key (`429 move-too-soon`).
+- Deliveries between the other key and someone else stay with that other party; the rest goes
+  into quarantine.
 - `GET /admin/holder/move/log` is an append-only log of every move and reversal, by stored key
-  and time. The written
+  and time.
+
+What is kept, and for how long: staged boxes 7 days; a move's snapshot (every row it moved,
+sealed rows still sealed, including a record deleted after the move) 14 days; quarantine 30 days
+after the reversal; the log for good. `sweep()` removes what is due, hourly. The written
 procedure, including how the rightful holder shows it is theirs, is
 [docs/reverse-a-key-change.md](docs/reverse-a-key-change.md).
 What this can't do: take back anything someone copied while they had the old keys, or the

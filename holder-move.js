@@ -35,11 +35,19 @@
 //   - every move keeps a snapshot of every row it moved, in every table, as it was;
 //   - within REVERSAL_WINDOW_MS of a move, the operator can reverse it (docs/reverse-a-key-change.md):
 //     a reversal is asked for, then confirmed no sooner than REVERSAL_DELAY_MS later (and shown on
-//     /alerts meanwhile, so a leaked operator token can't do it quietly). It takes every row the
-//     receiving key holds into quarantine (never deleted), puts the snapshot back as it was,
-//     retires the receiving key, and holds the old key: until the hold ends the old key is refused
-//     everywhere, except to stage for and move to the one new key the rightful holder named;
+//     /alerts meanwhile, so a leaked operator token can't do it quietly). While it waits, the key
+//     that received the move can't move on. Confirming takes every row the receiving key holds into
+//     quarantine (kept QUARANTINE_TTL_MS), except deliveries between that key and someone else,
+//     which stay with the other party; puts the snapshot back as it was; retires the receiving key;
+//     and holds the old key: until the hold ends the old key may only read its records and
+//     licences (what sealing them again needs; whoever holds the old key has the old vault key
+//     too, so this shows nothing new) and stage for and move to the one new key the rightful
+//     holder named. After the hold, the old key can't move anywhere else for MOVE_COOLDOWN_MS;
 //   - every move, request, reversal and hold change is in an append-only log (in every backup).
+//
+// How long each part is kept (the site's privacy policy says the same): staged boxes 7 days, a
+// move's snapshot 14 days, quarantine 30 days after the reversal (sweep() removes them, hourly),
+// the log for good.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -52,17 +60,26 @@ const STAGE_MAX_ROWS = 500;
 /** Staged rows nobody moved are dropped after this long. */
 const STAGE_TTL_MS = 7 * 86_400_000;
 const KINDS = ['records', 'licenses'];
-/** A key that received a move may not move on for this long (a hijacker can't hop the records on). */
+/**
+ * A key that received a move may not move on for this long (a hijacker can't hop the records on).
+ * The same wait follows a hold after a reversal: the old key may move only to the rightful
+ * holder's new key until it has passed, so the leaver can't take the records again the moment the
+ * hold ends.
+ */
 const MOVE_COOLDOWN_MS = 24 * 3600_000;
 /** How long after a move it can be reversed; its snapshot is kept this long. */
 const REVERSAL_WINDOW_MS = 14 * 86_400_000;
 /** A reversal is confirmed no sooner than this after it was asked for, and no later than REVERSAL_EXPIRY_MS. */
 const REVERSAL_DELAY_MS = 3600_000;
 const REVERSAL_EXPIRY_MS = 72 * 3600_000;
+/** What a reversal took into quarantine is deleted this long after the reversal. */
+const QUARANTINE_TTL_MS = 30 * 86_400_000;
 /** How long a reversal holds the old key to the rightful holder's new key, by default and at most. */
 const HOLD_DEFAULT_HOURS = 72;
 const HOLD_MAX_HOURS = 720;
 const STORED = /^h1:[0-9a-f]{64}$/;
+/** The reads a held key may still make (holdRefusal): its records and its licences. */
+const READS_UNDER_HOLD = ['/api/records', '/api/licenses'];
 
 /**
  * Every column that names a holder by the stored form of their key. HOLDER_KEY_COLUMNS (the
@@ -195,6 +212,9 @@ const createHolderMove = (db) => {
   const retireBy = db.prepare('INSERT OR REPLACE INTO holder_moves (from_key, to_key, moved_at, by_operator) VALUES (?,?,?,1)');
   const reversalById = db.prepare('SELECT * FROM holder_move_reversals WHERE id = ?');
   const pendingFor = db.prepare("SELECT id FROM holder_move_reversals WHERE from_key = ? AND state = 'requested' AND requested_at > ?");
+  /** A reversal waiting for the move INTO this key: the key is frozen until it is confirmed or dropped. */
+  const pendingInto = db.prepare("SELECT id FROM holder_move_reversals WHERE to_key = ? AND state = 'requested' AND requested_at > ?");
+  const dropOldQuarantine = db.prepare('DELETE FROM holder_move_quarantine WHERE at < ?');
   const pendingAll = db.prepare("SELECT COUNT(*) AS n FROM holder_move_reversals WHERE state = 'requested' AND requested_at > ?");
   const addReversal = db.prepare(`INSERT INTO holder_move_reversals (id, from_key, to_key, allow_to, hold_hours, note, requested_at, state)
     VALUES (?,?,?,?,?,?,?,'requested')`);
@@ -222,13 +242,20 @@ const createHolderMove = (db) => {
     return { waiting: n, plan };
   };
 
-  /** Why `to` can't receive a move from `from`, or null. */
-  const targetProblem = (from, toRaw) => {
+  /**
+   * Why `to` can't receive a move from `from`, or null. A new key must hold nothing, except the
+   * one the operator named for a hold (allowTo): the rightful holder's device may already have
+   * saved something under it (a record made on a device that took the new backup file), and the
+   * held move must still be able to finish. Record and licence ids are unique across holders, so
+   * nothing collides.
+   */
+  const targetProblem = (from, toRaw, now = Date.now()) => {
     if (typeof toRaw !== 'string' || !HEX64.test(toRaw.trim())) return { status: 400, error: 'to must be the new holder key: 64 hexadecimal characters' };
     const to = storedHolderKey(toRaw.trim());
     if (to === from) return { status: 400, error: 'the new key is the same as the old one' };
     if (wasRetired(to)) return { status: 409, error: 'that key was retired by an earlier change of keys and can never be used again', code: 'key-retired' };
-    if (holdsAnything(to)) return { status: 409, error: 'the new key already holds records; a change of keys moves everything to a key that holds nothing', code: 'target-not-empty' };
+    const named = activeHold(from, now)?.allow_to === to;
+    if (!named && holdsAnything(to)) return { status: 409, error: 'the new key already holds records; a change of keys moves everything to a key that holds nothing', code: 'target-not-empty' };
     return null;
   };
 
@@ -275,6 +302,11 @@ const createHolderMove = (db) => {
     holdRefusal(stored, { method, path, body, movePath }) {
       const h = stored ? activeHold(stored) : null;
       if (!h) return null;
+      // Reading its records and licences, as the site does a page at a time to seal them again
+      // for allowTo (round 3 review, blocking 1: refusing reads left the rightful holder unable to
+      // finish). Whoever holds the old key holds the old vault key too, and nothing can be added
+      // under the old key during the hold, so this shows nobody anything they couldn't already open.
+      if (method === 'GET' && READS_UNDER_HOLD.includes(path)) return null;
       const toRaw = body?.to;
       const isMove = path === movePath && (method === 'PUT' || method === 'POST');
       if (isMove && typeof toRaw === 'string' && HEX64.test(toRaw.trim()) && storedHolderKey(toRaw.trim()) === h.allow_to) return null;
@@ -287,7 +319,7 @@ const createHolderMove = (db) => {
 
     stage(from, body) {
       const { to: toRaw, kind, rows } = body ?? {};
-      const bad = targetProblem(from, toRaw);
+      const bad = targetProblem(from, toRaw, Date.now());
       if (bad) return bad;
       if (!KINDS.includes(kind)) return { status: 400, error: 'kind must be "records" or "licenses"' };
       if (!Array.isArray(rows) || rows.length === 0) return { status: 400, error: 'rows must be a list of { id, sealed }' };
@@ -330,15 +362,22 @@ const createHolderMove = (db) => {
             ? { moved: true, already: true }
             : { status: 409, error: 'this key was already handed over to a different key', code: 'moved-elsewhere' };
         }
-        const bad = targetProblem(from, toRaw);
-        if (bad) return bad;
         const now = Date.now();
+        const bad = targetProblem(from, toRaw, now);
+        if (bad) return bad;
         const hold = activeHold(from, now);
         if (hold && hold.allow_to !== to) {
           return { status: 423, error: 'after a reversal by the operator, this key may move only to the new key its holder named, for now', code: 'on-hold', until: new Date(hold.until).toISOString() };
         }
-        if (pendingFor.get(from, now - REVERSAL_EXPIRY_MS)) {
-          return { status: 423, error: 'a reversal of an earlier change of keys is waiting for the operator', code: 'on-hold' };
+        // The move into this key is waiting to be reversed: it can't move on meanwhile, or the
+        // reversal would find the rows gone (round 3 review, K5).
+        if (pendingInto.get(from, now - REVERSAL_EXPIRY_MS)) {
+          return { status: 423, error: 'a reversal of the change of keys into this key is waiting for the operator', code: 'on-hold' };
+        }
+        // A hold that ended: for a day more, the old key moves only to the key the hold named.
+        const ended = holdOf.get(from);
+        if (!hold && ended && ended.allow_to !== to && now < ended.until + MOVE_COOLDOWN_MS) {
+          return { status: 429, error: 'a hold on this key ended less than a day ago; until a day has passed it can move only to the key the hold named', code: 'move-too-soon', until: new Date(ended.until + MOVE_COOLDOWN_MS).toISOString() };
         }
         const got = receivedAt.get(from)?.at;
         if (!hold && got && now - got < MOVE_COOLDOWN_MS) {
@@ -438,8 +477,19 @@ const createHolderMove = (db) => {
           if (s.tbl === 'records') before.records++;
           if (s.tbl === 'licenses') before.licences++;
         }
-        // Everything the receiving key holds, into quarantine.
-        const taken = rowsOf(r.to_key);
+        // Everything the receiving key holds, into quarantine. Except a delivery between that key
+        // and someone else that the move didn't bring (round 3 review): it is the other party's
+        // too. One someone sent that the receiving key took stays taken (the material went there,
+        // and the sender's record says so; reopening it would let it be taken twice), and one the
+        // receiving key sent that someone took stays theirs. Left as it is, naming a key that
+        // opens nothing from now on.
+        const moved = new Set(snapshot.map((s) => `${s.tbl}\0${parse(s.row_json)?.__rowid}`));
+        const othersToo = (tbl, row) =>
+          tbl === 'transfers' && !moved.has(`${tbl}\0${row.__rowid}`) &&
+          [row.from_holder, row.claimed_by].some((k) => typeof k === 'string' && k !== r.to_key && k !== r.from_key);
+        const all = rowsOf(r.to_key);
+        const taken = all.filter(({ tbl, row }) => !othersToo(tbl, row));
+        const keptForOthers = all.length - taken.length;
         for (const { tbl, row } of taken) {
           quarantine.run(id, r.from_key, tbl, json(row), now);
           db.prepare(`DELETE FROM ${tbl} WHERE rowid = ?`).run(row.__rowid);
@@ -468,11 +518,12 @@ const createHolderMove = (db) => {
           restoredRows: restored,
           ...(Object.keys(notRestored).length ? { notRestored } : {}),
           quarantinedRows: taken.length,
+          ...(keptForOthers ? { keptForOthers } : {}),
           records: { atMove: before.records, now: after.records },
           licences: { atMove: before.licences, now: after.licences },
           hold: holdView(holdOf.get(r.from_key)),
         };
-        log.run(now, 'reverse', r.to_key, r.from_key, JSON.stringify({ id, restoredRows: restored, notRestored, quarantinedRows: taken.length }));
+        log.run(now, 'reverse', r.to_key, r.from_key, JSON.stringify({ id, restoredRows: restored, notRestored, quarantinedRows: taken.length, keptForOthers }));
         return out;
       }).immediate();
     },
@@ -490,6 +541,19 @@ const createHolderMove = (db) => {
       setHold.run(from, allowTo, until);
       log.run(now, 'hold-repointed', from, allowTo, JSON.stringify({ was: h.allow_to, until: new Date(until).toISOString(), note: note.trim() }));
       return { hold: holdView(holdOf.get(from)) };
+    },
+
+    /**
+     * Removes what is kept only for a while: staged boxes after 7 days, snapshots after 14 days
+     * (no reversal is possible after that), quarantine 30 days after its reversal. The log stays.
+     * Run hourly by server.js, and on every stage and move.
+     */
+    sweep(now = Date.now()) {
+      return {
+        staged: dropOld.run(now - STAGE_TTL_MS).changes,
+        snapshots: dropOldSnaps.run(now - REVERSAL_WINDOW_MS).changes,
+        quarantine: dropOldQuarantine.run(now - QUARANTINE_TTL_MS).changes,
+      };
     },
 
     /** Reversals waiting for confirmation now (for /alerts). */
@@ -518,4 +582,5 @@ const createHolderMove = (db) => {
 
 module.exports = {
   createHolderMove, MOVE_COLUMNS, STAGE_MAX_ROWS, KEY_CHANGED, MOVE_COOLDOWN_MS, REVERSAL_WINDOW_MS, REVERSAL_DELAY_MS,
+  STAGE_TTL_MS, QUARANTINE_TTL_MS,
 };
