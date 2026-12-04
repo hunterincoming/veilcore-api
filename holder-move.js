@@ -80,6 +80,8 @@ const REVERSAL_DELAY_MS = 3600_000;
 const REVERSAL_EXPIRY_MS = 72 * 3600_000;
 /** What a reversal took into quarantine is deleted this long after the reversal. */
 const QUARANTINE_TTL_MS = 30 * 86_400_000;
+/** A hold still open after this long shows on /alerts. */
+const HOLD_ALERT_MS = 30 * 86_400_000;
 /** A hold's `until` while it lasts: it has no end time, only a release (releaseHold) or the move. */
 const HOLD_OPEN = 8.64e15;
 const NO_HOURS = 'a hold no longer ends after a set time: it lasts until the old key moves to allowTo, or until you release it (POST /admin/holder/move/hold/release)';
@@ -166,6 +168,22 @@ const createHolderMove = (db) => {
       allow_to  TEXT NOT NULL,
       until     INTEGER NOT NULL
     );
+    -- Rows a reversal kept as someone else left them (back under the old key): an undo moves
+    -- them on again.
+    CREATE TABLE IF NOT EXISTS holder_move_kept (
+      reversal_id  TEXT NOT NULL,
+      tbl          TEXT NOT NULL,
+      row_rowid    INTEGER NOT NULL
+    );
+    -- Undoing a reversal made by mistake: asked for, then confirmed an hour later, like a reversal.
+    CREATE TABLE IF NOT EXISTS holder_move_undos (
+      id            TEXT PRIMARY KEY,
+      reversal_id   TEXT NOT NULL,
+      note          TEXT NOT NULL,
+      requested_at  INTEGER NOT NULL,
+      state         TEXT NOT NULL,
+      done_at       INTEGER
+    );
     -- Every move, reversal and hold change: stored keys and times only, never a key. Append only.
     CREATE TABLE IF NOT EXISTS holder_move_log (
       seq       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -180,6 +198,10 @@ const createHolderMove = (db) => {
     CREATE TRIGGER IF NOT EXISTS holder_move_log_no_delete BEFORE DELETE ON holder_move_log
       BEGIN SELECT RAISE(ABORT, 'holder_move_log is append-only'); END;
   `);
+  // When each hold began, for /alerts (a hold left open for weeks needs a look). Added later.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('holder_move_holds') WHERE name = 'since'").get()) {
+    db.exec('ALTER TABLE holder_move_holds ADD COLUMN since INTEGER');
+  }
   const tableNames = () => new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => t.name));
   const hasColumn = (t, c) => !!db.prepare(`SELECT 1 FROM pragma_table_info('${t}') WHERE name = ?`).get(c);
   /** The move columns of tables that exist now (modules made later are looked up again on a move). */
@@ -213,8 +235,19 @@ const createHolderMove = (db) => {
   const dropOldSnaps = db.prepare(`DELETE FROM holder_move_snapshot WHERE taken_at < ? AND from_key NOT IN (
     SELECT from_key FROM holder_move_reversals WHERE state = 'requested' AND requested_at > ?)`);
   const quarantine = db.prepare('INSERT INTO holder_move_quarantine (reversal_id, from_key, tbl, row_json, at) VALUES (?,?,?,?,?)');
-  const holdOf = db.prepare('SELECT allow_to, until FROM holder_move_holds WHERE from_key = ?');
-  const setHold = db.prepare('INSERT OR REPLACE INTO holder_move_holds (from_key, allow_to, until) VALUES (?,?,?)');
+  const holdOf = db.prepare('SELECT allow_to, until, since FROM holder_move_holds WHERE from_key = ?');
+  const setHoldRow = db.prepare('INSERT OR REPLACE INTO holder_move_holds (from_key, allow_to, until, since) VALUES (?,?,?,?)');
+  /** A hold set or changed; `since` stays from when it began. */
+  const setHold = { run: (from, allowTo, until, since = holdOf.get(from)?.since ?? Date.now()) => setHoldRow.run(from, allowTo, until, since) };
+  const oldHolds = db.prepare('SELECT COUNT(*) AS n FROM holder_move_holds WHERE until >= ? AND since IS NOT NULL AND since < ?');
+  const keep = db.prepare('INSERT INTO holder_move_kept (reversal_id, tbl, row_rowid) VALUES (?,?,?)');
+  const keptOf = db.prepare('SELECT tbl, row_rowid FROM holder_move_kept WHERE reversal_id = ?');
+  const quarantinedOf = db.prepare('SELECT seq, tbl, row_json FROM holder_move_quarantine WHERE reversal_id = ? ORDER BY seq');
+  const dropQuarantined = db.prepare('DELETE FROM holder_move_quarantine WHERE reversal_id = ?');
+  const undoById = db.prepare('SELECT * FROM holder_move_undos WHERE id = ?');
+  const undoPendingFor = db.prepare("SELECT id FROM holder_move_undos WHERE reversal_id = ? AND state = 'requested' AND requested_at > ?");
+  const undoPendingAll = db.prepare("SELECT COUNT(*) AS n FROM holder_move_undos WHERE state = 'requested' AND requested_at > ?");
+  const lastReversalOf = db.prepare("SELECT to_key FROM holder_move_reversals WHERE from_key = ? AND state = 'done' ORDER BY done_at DESC LIMIT 1");
   const dropHold = db.prepare('DELETE FROM holder_move_holds WHERE from_key = ?');
   const receivedAt = db.prepare('SELECT MAX(moved_at) AS at FROM holder_moves WHERE to_key = ? AND by_operator = 0');
   const log = db.prepare('INSERT INTO holder_move_log (at, action, from_key, to_key, note) VALUES (?,?,?,?,?)');
@@ -231,6 +264,17 @@ const createHolderMove = (db) => {
   const endReversal = db.prepare('UPDATE holder_move_reversals SET state = ?, done_at = ? WHERE id = ?');
 
   const parse = (s) => { try { return JSON.parse(s); } catch { return null; } };
+  /** Why reversal `r` can't be undone now, or null. */
+  const undoProblem = (r, now) => {
+    if (!r || r.state !== 'done') return { status: 409, error: 'that reversal is not in force', code: 'no-reversal' };
+    if (!db.prepare('SELECT 1 FROM holder_move_quarantine WHERE reversal_id = ? LIMIT 1').get(r.id)) {
+      return { status: 409, error: 'what that reversal took is no longer kept (30 days), so it can’t be undone', code: 'too-old' };
+    }
+    if (wasRetired(r.from_key) || !activeHold(r.from_key, now)) {
+      return { status: 409, error: 'the old key moved on since the reversal (or its hold was released): reverse that move first, then undo this', code: 'moved-on' };
+    }
+    return null;
+  };
   /** The hold on a key now, or null. */
   const activeHold = (from, now = Date.now()) => {
     const h = holdOf.get(from);
@@ -438,6 +482,7 @@ const createHolderMove = (db) => {
         if (now - m.moved_at > REVERSAL_WINDOW_MS) return { status: 409, error: 'that change of keys is too old to reverse', code: 'too-old' };
         if (movedTo.get(m.to_key)) return { status: 409, error: 'the rows have moved on from the key they went to; reverse that change first', code: 'moved-again' };
         if (allowTo === m.to_key || allowTo === from) return { status: 400, error: 'allowTo must be a new key, not one of the two in the change' };
+        if (wasRetired(allowTo)) return { status: 409, error: 'that key was retired by an earlier change of keys and can never be used again', code: 'key-retired' };
         if (pendingFor.get(from, now - REVERSAL_EXPIRY_MS)) return { status: 409, error: 'a reversal of this change is already waiting', code: 'pending' };
         const id = `REV-${require('node:crypto').randomBytes(8).toString('hex').toUpperCase()}`;
         addReversal.run(id, from, m.to_key, allowTo, 0, note.trim(), now);
@@ -557,7 +602,8 @@ const createHolderMove = (db) => {
         retireBy.run(r.to_key, r.from_key, now);
         dropSnap.run(r.from_key);
         dropAllStaged.run(r.to_key);
-        setHold.run(r.from_key, r.allow_to, HOLD_OPEN);
+        for (const { tbl, row } of kept) keep.run(id, tbl, row.__rowid);
+        setHold.run(r.from_key, r.allow_to, HOLD_OPEN, now);
         endReversal.run('done', now, id);
         const out = {
           reversed: true,
@@ -582,6 +628,10 @@ const createHolderMove = (db) => {
       if (typeof note !== 'string' || !note.trim() || note.length > 500) return { status: 400, error: 'note is required, at most 500 characters' };
       const h = activeHold(from, now);
       if (!h) return { status: 404, error: 'no hold on that key now' };
+      // Never a key that was retired, or one of the two in the change (fifth review): the hold
+      // would then let nobody finish, or let the leaver's key take the records back.
+      if (wasRetired(allowTo)) return { status: 409, error: 'that key was retired by an earlier change of keys and can never be used again', code: 'key-retired' };
+      if (allowTo === from || allowTo === lastReversalOf.get(from)?.to_key) return { status: 400, error: 'allowTo must be a new key, not one of the two in the change' };
       setHold.run(from, allowTo, h.until);
       log.run(now, 'hold-repointed', from, allowTo, JSON.stringify({ was: h.allow_to, note: note.trim() }));
       return { hold: holdView(holdOf.get(from)) };
@@ -614,8 +664,111 @@ const createHolderMove = (db) => {
       };
     },
 
-    /** Reversals waiting for confirmation now (for /alerts). */
-    pendingReversals: (now = Date.now()) => pendingAll.get(now - REVERSAL_EXPIRY_MS).n,
+    /** Reversals, and undos of reversals, waiting for confirmation now (for /alerts). */
+    pendingReversals: (now = Date.now()) => pendingAll.get(now - REVERSAL_EXPIRY_MS).n + undoPendingAll.get(now - REVERSAL_EXPIRY_MS).n,
+
+    /** Holds still open after HOLD_ALERT_MS (for /alerts): someone should finish or release them. */
+    oldHolds: (now = Date.now()) => oldHolds.get(HOLD_OPEN, now - HOLD_ALERT_MS).n,
+
+    /**
+     * Operator: ask to undo a reversal made by mistake (fifth review: a wrong reversal retired the
+     * rightful holder's new key for good and quarantined what they made, with no way back).
+     * Only while its quarantine is kept (30 days) and the old key is still held, unmoved. If the
+     * wrong party already finished their move, reverse that move first; the old key is then held
+     * again. Nothing changes until confirmUndo, no sooner than an hour later; /alerts shows it.
+     */
+    requestUndo({ reversal, note } = {}, now = Date.now()) {
+      if (typeof note !== 'string' || !note.trim() || note.length > 500) return { status: 400, error: 'note is required (who asked, how it was confirmed), at most 500 characters' };
+      return db.transaction(() => {
+        const r = typeof reversal === 'string' ? reversalById.get(reversal) : undefined;
+        if (!r || r.state !== 'done') return { status: 404, error: 'no reversal carried out with that id', code: 'no-reversal' };
+        const bad = undoProblem(r, now);
+        if (bad) return bad;
+        if (undoPendingFor.get(r.id, now - REVERSAL_EXPIRY_MS)) return { status: 409, error: 'an undo of this reversal is already waiting', code: 'pending' };
+        const id = `UNDO-${require('node:crypto').randomBytes(8).toString('hex').toUpperCase()}`;
+        db.prepare("INSERT INTO holder_move_undos (id, reversal_id, note, requested_at, state) VALUES (?,?,?,?,'requested')").run(id, r.id, note.trim(), now);
+        log.run(now, 'unreverse-requested', r.from_key, r.to_key, JSON.stringify({ id, reversal: r.id, note: note.trim() }));
+        return { requested: true, id, confirmAfter: new Date(now + REVERSAL_DELAY_MS).toISOString(), expiresAt: new Date(now + REVERSAL_EXPIRY_MS).toISOString() };
+      }).immediate();
+    },
+
+    /** Operator: drop an undo that is waiting. */
+    cancelUndo(id, now = Date.now()) {
+      const u = typeof id === 'string' ? undoById.get(id) : undefined;
+      if (!u || u.state !== 'requested') return { status: 404, error: 'no undo waiting with that id' };
+      db.prepare("UPDATE holder_move_undos SET state = 'cancelled', done_at = ? WHERE id = ?").run(now, id);
+      const r = reversalById.get(u.reversal_id);
+      log.run(now, 'unreverse-cancelled', r.from_key, r.to_key, JSON.stringify({ id }));
+      return { cancelled: true };
+    },
+
+    /**
+     * Operator: carry out an undo asked for at least REVERSAL_DELAY_MS ago. What the old key holds
+     * now goes into quarantine (and into a new snapshot, so this undo can itself be reversed in
+     * the usual way); what the reversal quarantined goes back, as it was; rows the reversal kept
+     * for others go back under the receiving key; that key is un-retired, the old key is retired
+     * to it again, and the hold ends. Answers the true counts.
+     */
+    confirmUndo(id, now = Date.now()) {
+      return db.transaction(() => {
+        const u = typeof id === 'string' ? undoById.get(id) : undefined;
+        if (!u || u.state !== 'requested') return { status: 404, error: 'no undo waiting with that id' };
+        if (now - u.requested_at < REVERSAL_DELAY_MS) {
+          return { status: 425, error: 'too early: an undo is confirmed no sooner than an hour after it was asked for', code: 'too-early', confirmAfter: new Date(u.requested_at + REVERSAL_DELAY_MS).toISOString() };
+        }
+        if (now - u.requested_at > REVERSAL_EXPIRY_MS) {
+          db.prepare("UPDATE holder_move_undos SET state = 'expired', done_at = ? WHERE id = ?").run(now, id);
+          return { status: 410, error: 'this undo was asked for too long ago; ask again', code: 'expired' };
+        }
+        const r = reversalById.get(u.reversal_id);
+        const bad = undoProblem(r, now);
+        if (bad) return bad;
+        const K = r.from_key;
+        const N = r.to_key;
+        // What the old key holds now: kept, and snapshotted, so this can be reversed again. Not the
+        // rows the reversal kept for others: those only go back under the receiving key, below.
+        const keptRows = new Set(keptOf.all(r.id).map((k) => `${k.tbl}\0${k.row_rowid}`));
+        const current = rowsOf(K).filter(({ tbl, row }) => !keptRows.has(`${tbl}\0${row.__rowid}`));
+        dropSnap.run(K);
+        for (const { tbl, row } of current) {
+          quarantine.run(id, K, tbl, json(row), now);
+          snap.run(K, tbl, json(row), now);
+          db.prepare(`DELETE FROM ${tbl} WHERE rowid = ?`).run(row.__rowid);
+        }
+        // What the reversal took, back as it was.
+        const back = quarantinedOf.all(r.id).map((q) => ({ tbl: q.tbl, row: parse(q.row_json) }));
+        back.sort((a, b) => (RESTORE_FIRST.includes(b.tbl) ? 1 : 0) - (RESTORE_FIRST.includes(a.tbl) ? 1 : 0));
+        let restored = 0;
+        const notRestored = {};
+        for (const { tbl, row } of back) {
+          if (putBack(tbl, row)) restored++;
+          else notRestored[tbl] = (notRestored[tbl] ?? 0) + 1;
+        }
+        dropQuarantined.run(r.id);
+        // Rows kept for others go back under the receiving key.
+        for (const k of keptOf.all(r.id)) {
+          for (const [t, c] of presentColumns()) {
+            if (t === k.tbl) db.prepare(`UPDATE ${t} SET ${c} = ? WHERE rowid = ? AND ${c} = ?`).run(N, k.row_rowid, K);
+          }
+        }
+        unretire.run(N);
+        db.prepare('INSERT OR REPLACE INTO holder_moves (from_key, to_key, moved_at, by_operator) VALUES (?,?,?,0)').run(K, N, now);
+        dropHold.run(K);
+        dropAllStaged.run(K);
+        endReversal.run('undone', now, r.id);
+        db.prepare("UPDATE holder_move_undos SET state = 'done', done_at = ? WHERE id = ?").run(now, id);
+        const out = {
+          undone: true,
+          restoredRows: restored,
+          ...(Object.keys(notRestored).length ? { notRestored } : {}),
+          quarantinedRows: current.length,
+          records: db.prepare('SELECT COUNT(*) AS n FROM records WHERE holder_key = ?').get(N).n,
+          licences: db.prepare('SELECT COUNT(*) AS n FROM licenses WHERE holder_key = ?').get(N).n,
+        };
+        log.run(now, 'unreverse', K, N, JSON.stringify({ id, reversal: r.id, restoredRows: restored, notRestored, quarantinedRows: current.length }));
+        return out;
+      }).immediate();
+    },
 
     /** Operator: changes staged from one old key, by new key, with counts and times. */
     stagedFrom(from) {

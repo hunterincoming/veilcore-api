@@ -1402,6 +1402,26 @@ app.post('/admin/holder/move/hold', (req, res) => {
   const { status, ...out } = holderMove.repointHold(req.body ?? {});
   res.status(status ?? 200).json(out);
 });
+/**
+ * Registry operator only: undo a reversal made by mistake (fifth review), in two steps an hour
+ * apart like a reversal: POST /admin/holder/move/reverse/:id/undo { note } asks;
+ * POST /admin/holder/move/undo/:id/confirm carries it out; .../cancel drops it.
+ */
+app.post('/admin/holder/move/reverse/:id/undo', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.requestUndo({ reversal: req.params.id, note: req.body?.note });
+  res.status(status ?? 200).json(out);
+});
+app.post('/admin/holder/move/undo/:id/confirm', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.confirmUndo(req.params.id);
+  res.status(status ?? 200).json(out);
+});
+app.post('/admin/holder/move/undo/:id/cancel', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.cancelUndo(req.params.id);
+  res.status(status ?? 200).json(out);
+});
 /** Registry operator only: end a hold ({ from, note }). Holds have no end time of their own. */
 app.post('/admin/holder/move/hold/release', (req, res) => {
   if (!requireOperator(req, res)) return;
@@ -4482,8 +4502,10 @@ app.get('/.well-known/veilcore-registry', (_req, res) => {
  *                       Batches sealed while VEILCORE_OTS=off were never sent and don't count
  *   disk-low            the volume has less than a fifth free, or less than twice the
  *                       database (a backup needs room for two temporary copies)
- *   key-reversal-pending  a reversal of a change of keys was asked for and waits to be
- *                       confirmed (docs/reverse-a-key-change.md): check it was you
+ *   key-reversal-pending  a reversal of a change of keys (or an undo of one) was asked for and
+ *                       waits to be confirmed (docs/reverse-a-key-change.md): check it was you
+ *   key-hold-old        a hold after a reversal has been open for over 30 days: help the holder
+ *                       finish, or release it
  */
 app.get('/alerts', (_req, res) => {
   const problems = [];
@@ -4501,6 +4523,8 @@ app.get('/alerts', (_req, res) => {
   // A reversal of a change of keys is waiting to be confirmed (holder-move.js): whoever watches
   // this sees it during the hour before it can be carried out, so a leaked token can't do it quietly.
   if (holderMove.pendingReversals() > 0) problems.push('key-reversal-pending');
+  // A hold after a reversal still open after 30 days: finish it with the holder, or release it.
+  if (holderMove.oldHolds() > 0) problems.push('key-hold-old');
   if (process.env.VEILCORE_OTS !== 'off' && batches?.otsBehind()) problems.push('ots-behind');
   if (DB_PATH !== ':memory:') {
     try {

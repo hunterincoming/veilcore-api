@@ -107,7 +107,32 @@ What confirming does:
 To point a hold at a different new key (the association lost the first one):
 `POST /admin/holder/move/hold { from, allowTo, note }`. To end a hold (the association gave up, or
 another way was agreed): `POST /admin/holder/move/hold/release { from, note }`. Both are logged.
-`holdHours` is refused now: holds have no end time.
+`holdHours` is refused now: holds have no end time. A hold can't be pointed at a retired key, or
+at either key of the change it reversed. `/alerts` shows `key-hold-old` for a hold still open
+after 30 days: call the association, help it finish, or release the hold.
+
+## 3. Undoing a reversal made by mistake
+
+If you reversed the wrong side (the leaver convinced you, and the association's change was the
+rightful one), undo it. Same two steps, an hour apart, and logged:
+
+```
+POST /admin/holder/move/reverse/<reversal id>/undo   { "note": "<who asked, how it was confirmed>" }
+POST /admin/holder/move/undo/<undo id>/confirm        (or .../cancel)
+```
+
+`/alerts` shows `key-reversal-pending` in between. Confirming:
+- takes what the old key holds now into quarantine, and keeps it as a snapshot, so the undo can
+  itself be reversed the usual way;
+- puts back everything the reversal took from the association's new key, as it was, including
+  records it made after its change;
+- moves rows the reversal kept for other people back under that key;
+- un-retires that key and retires the old key to it again, and ends the hold.
+
+It's possible only while what the reversal took is still kept (30 days) and the old key is still
+held. If the wrong side already finished its move (`409 moved-on`), first reverse that move: ask
+the association for a fresh code to name as `allowTo`. That puts the old key under a hold again,
+and then you can undo the first reversal.
 
 ## What reversing can't do
 
@@ -118,3 +143,10 @@ another way was agreed): `POST /admin/holder/move/hold/release { from, note }`. 
 - A row whose place was taken since (for example, someone else stored that record id after the
   leaver deleted it) is not put back. It's counted under `notRestored`.
 - On-chain record secrets aren't touched by any of this.
+- **Royalties and parentage the moved key accepted** stay. Say the leaver, as the moved key,
+  accepted an obligation on one of the association's records: a royalty that its own second key
+  proposed. The row names that second key as beneficiary, not the moved key, so it isn't moved
+  back, and only the beneficiary can release it. Parent links the moved key confirmed also stay.
+  Look for them in the log's time window, and tell the association. Removing one needs the other
+  party, or a decision made outside VeilCore. (`test/holder-move-round5.test.mjs` shows the
+  royalty case.)
