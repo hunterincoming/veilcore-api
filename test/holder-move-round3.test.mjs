@@ -342,7 +342,11 @@ test('staged boxes, snapshots and quarantine go when their time is up; the log s
   const count = (sql, ...a) => db.prepare(sql).get(...a).n;
   const staged = () => count('SELECT COUNT(*) AS n FROM holder_move_rows WHERE to_key = ?', storedHolderKey(unused));
   const snaps = () => count('SELECT COUNT(*) AS n FROM holder_move_snapshot WHERE from_key = ?', storedHolderKey(K));
-  const quar = () => count('SELECT COUNT(*) AS n FROM holder_move_quarantine WHERE from_key = ?', storedHolderKey(K2));
+  // What the reversal kept: the rows it removed (quarantine) and every row as it was before
+  // (holder_move_before, what an undo puts back); both go after 30 days.
+  const quar = () =>
+    count('SELECT COUNT(*) AS n FROM holder_move_quarantine WHERE from_key = ?', storedHolderKey(K2)) +
+    count("SELECT COUNT(*) AS n FROM holder_move_before WHERE reversal_id IN (SELECT id FROM holder_move_reversals WHERE from_key = ?)", storedHolderKey(K2));
   const logs = () => count('SELECT COUNT(*) AS n FROM holder_move_log');
   assert.ok(staged() > 0 && snaps() > 0 && quar() > 0);
   const log0 = logs();

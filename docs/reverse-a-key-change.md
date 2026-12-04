@@ -148,7 +148,23 @@ held. If the wrong side already finished its move (`409 moved-on`), first revers
 the association for a fresh code to name as `allowTo`. That puts the old key under a hold again,
 and then you can undo the first reversal.
 
+## When a row can't go back
+
+A reversal or an undo puts rows back by each table's own key (a record's id, a delivery's id).
+If another row has taken that key meanwhile, the copy is not dropped: it is kept in
+`holder_move_unrestored`, the answer counts it under `notRestored`, and `/alerts` says
+`key-restore-failed` until you deal with it. Nothing sweeps that table. Look at the copy, talk to
+the association, and put it back by hand, or keep it. Removing it later is your call.
+
 ## What reversing can't do
+
+- **A leaver who kept a delivery's claim code can take the delivery with a second key**, during the
+  hold or any time before the buyer does. VeilCore can't tell that key from any buyer's, so it is
+  kept like anyone else's claim ("for others"). Tell the association to cancel open deliveries
+  and give the lab a new code when someone leaves.
+- **What follows the key, not the holder's data,** is never put back: a paid plan's state from the
+  payment provider, and the timestamp queue. A plan change the provider makes during the hold
+  stays.
 
 - It can't take back what the leaver read or copied while they had access.
 - What the leaver did that isn't held under a key is not undone. That covers messages sent on
@@ -164,3 +180,38 @@ and then you can undo the first reversal.
   Look for them in the log's time window, and tell the association. Removing one needs the other
   party, or a decision made outside VeilCore. (`test/holder-move-round5.test.mjs` shows the
   royalty case.)
+
+## Design: why rows are copied and put back, with an owner for every column
+
+Seventh review, 4 Dec 2026. Earlier rounds kept finding the same kind of bug: copy rows out, put
+them back, and guess case by case which parts someone else had changed. The fix was to stop
+guessing.
+
+**The design kept: copies, put back by each table's own key, with one ownership table.**
+`holder-move-restore.js` has `OWNERSHIP`. For every table a change of keys touches, it lists
+every column and whose it is: the holder's, the other party's (a buyer, a lab, the record's
+holder), the payment provider's, or the registry's own. Putting rows back changes only the
+holder's own columns, and only on rows where that side is the holder's. Every other column stays
+exactly as it is now. Rows are matched on the table's own key, never on SQLite's rowid. A test
+fails if a column is added anywhere without an owner. A property test runs thousands of random
+sequences and checks, after every step, that nothing the holder saved is lost, that nothing a
+third party did is reverted, and that no delivery is taken twice.
+
+**The design considered and not chosen: indirection.** In that design, rows would name a stable
+holder id instead of the key's digest. A change of keys would only change which key maps to that
+id, and would never touch data rows. It is cleaner for rows shared with other people, but:
+- A reversal still has to undo what the leaver did to the holder's own records, licences and
+  sharing choices: records deleted, changed or added. That needs copies and a restore either way,
+  which is the part that was wrong.
+- Every place that finds rows by the key's digest would have to go through the mapping instead.
+  That is about seventy places across six modules: records, licences, deliveries, lab results,
+  royalties, billing and timestamps. One missed place quietly shows a holder nothing, or keeps
+  answering a retired key, and nothing would flag it.
+- Deliveries and royalties also derive party ids from the key itself, so those would need
+  re-deriving too.
+- Doing that migration on the live registry, on top of this change, carries more risk than
+  making the copy-and-restore complete and checking it with the property test.
+
+If more tables come to be shared with other people later, indirection is worth revisiting as
+its own change.
+

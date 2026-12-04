@@ -4507,6 +4507,8 @@ app.get('/.well-known/veilcore-registry', (_req, res) => {
  *                       waits to be confirmed (docs/reverse-a-key-change.md): check it was you
  *   key-hold-old        a hold after a reversal has been open for over 30 days: help the holder
  *                       finish, or release it
+ *   key-restore-failed  a reversal or an undo couldn't put a row back (its key was taken); the
+ *                       copy is kept in holder_move_unrestored: look at it
  */
 app.get('/alerts', (_req, res) => {
   const problems = [];
@@ -4526,6 +4528,8 @@ app.get('/alerts', (_req, res) => {
   if (holderMove.pendingReversals() > 0) problems.push('key-reversal-pending');
   // A hold after a reversal still open after 30 days: finish it with the holder, or release it.
   if (holderMove.oldHolds() > 0) problems.push('key-hold-old');
+  // A row a reversal or an undo couldn't put back, kept aside (holder-move-restore.js).
+  if (holderMove.unrestored() > 0) problems.push('key-restore-failed');
   if (process.env.VEILCORE_OTS !== 'off' && batches?.otsBehind()) problems.push('ots-behind');
   if (DB_PATH !== ':memory:') {
     try {

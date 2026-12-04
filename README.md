@@ -1087,6 +1087,12 @@ Whoever holds the old key can change keys, including someone who should have los
 - `GET /admin/holder/move/log` is an append-only log of every move and reversal, by stored key
   and time.
 
+Rows go back by each table's own key, and only the holder's own columns change. Every column of
+every such table has an owner in `holder-move-restore.js` `OWNERSHIP`, and a test checks the list
+against the schema. A copy that can't go back is kept in `holder_move_unrestored`, and `/alerts`
+says `key-restore-failed`. `test/holder-move-property.test.mjs` runs 3,000 seeded random sequences
+against the invariants (`PROPERTY_RUNS`, `PROPERTY_SEED`).
+
 What is kept, and for how long: staged boxes 7 days; a move's snapshot (every row it moved,
 sealed rows still sealed, including a record deleted after the move) 14 days, or longer while a
 reversal asked for in that time waits; quarantine 30 days
