@@ -151,10 +151,26 @@ and then you can undo the first reversal.
 ## When a row can't go back
 
 A reversal or an undo puts rows back by each table's own key (a record's id, a delivery's id).
-If another row has taken that key meanwhile, the copy is not dropped: it is kept in
-`holder_move_unrestored`, the answer counts it under `notRestored`, and `/alerts` says
-`key-restore-failed` until you deal with it. Nothing sweeps that table. Look at the copy, talk to
-the association, and put it back by hand, or keep it. Removing it later is your call.
+Through the registry's own routes that place stays free:
+- a deleted record or licence id stays deleted for good;
+- the id of a row a restore set aside is reserved for 30 days, while its copy is kept (a save of
+  it is refused with `code: "reserved"`);
+- a proof code's first holder stays recorded, so nobody else can save that proof code meanwhile.
+
+So a place is taken only by a row changed outside those routes (by hand in the database, or by
+loading a backup), or after a reservation ran out. If it happens, the copy is not dropped. It is
+kept in `holder_move_unrestored`, the answer counts it under `notRestored`, and `/alerts` says
+`key-restore-failed` until you deal with it. Nothing sweeps that table.
+
+1. List them: `GET /admin/holder/move/unrestored`. Each has a number (`seq`), the table, the copy,
+   the key it was for (`for`) and why it couldn't go back.
+2. Find what holds the place now, and talk to the association. If the row there shouldn't be
+   there, move it aside yourself (keep a copy).
+3. Put the copy back: `POST /admin/holder/move/unrestored/:seq/put-back { note }`. It goes back
+   under the key in control now: the key it was kept for, or the key that key has moved to since.
+   Its box is still sealed for the key it was saved under, so if the association has changed
+   keys since, it needs the earlier key's backup to open it. `409 still-taken` means the place is
+   still taken; nothing changes. It is logged, and the alert clears once none are left.
 
 ## What reversing can't do
 
@@ -163,15 +179,19 @@ the association, and put it back by hand, or keep it. Removing it later is your 
   kept like anyone else's claim ("for others"). Tell the association to cancel open deliveries
   and give the lab a new code when someone leaves.
 - **What follows the key, not the holder's data,** is never put back: a paid plan's state from the
-  payment provider, and the timestamp queue. A plan change the provider makes during the hold
-  stays.
+  payment provider, a lab's upload count, and the timestamp queue. A plan change the provider
+  makes during the hold stays.
+- **A plan bought during the window by the key that took over** stays with that key (now
+  retired). It isn't handed to the association: the association didn't choose it, and the money
+  isn't theirs. Cancel or refund it at the payment provider. A plan from before the change goes
+  back to the association with its records.
 
 - It can't take back what the leaver read or copied while they had access.
 - What the leaver did that isn't held under a key is not undone. That covers messages sent on
   deal channels, signatures made with a lab key, and things done on chain. Deliveries with other
   people stay with them (above).
-- A row whose place was taken since (for example, someone else stored that record id after the
-  leaver deleted it) is not put back. It's counted under `notRestored`.
+- A row whose place was taken outside the registry's routes is not put back until you free the
+  place (see "When a row can't go back").
 - On-chain record secrets aren't touched by any of this.
 - **Royalties and parentage the moved key accepted** stay. Say the leaver, as the moved key,
   accepted an obligation on one of the association's records: a royalty that its own second key
@@ -193,9 +213,27 @@ every column and whose it is: the holder's, the other party's (a buyer, a lab, t
 holder), the payment provider's, or the registry's own. Putting rows back changes only the
 holder's own columns, and only on rows where that side is the holder's. Every other column stays
 exactly as it is now. Rows are matched on the table's own key, never on SQLite's rowid. A test
-fails if a column is added anywhere without an owner. A property test runs thousands of random
-sequences and checks, after every step, that nothing the holder saved is lost, that nothing a
-third party did is reverted, and that no delivery is taken twice.
+fails if a column is added to one of those tables without an owner. Another test looks at every
+column of every table: one that names a holder, by its name or by holding a key's stored form,
+must either be moved by a change of keys or be listed in that test with the reason it isn't. A
+property test runs 2,000 random sequences of 30 steps. After every step it checks that nothing
+the holder saved is lost or left as the leaver changed it, that nothing a third party did is
+reverted, that no delivery is taken twice, and that nothing reserved is taken by another key. It
+counts how often each path is reached and fails if one is reached too rarely.
+
+**What stays reserved (eighth review).** A restore never frees something another key could then
+take. These are the "first claim" columns, and how each is kept:
+- *A proof code's first holder* (`fingerprint_holders`): never removed by a restore.
+- *A deleted record or licence id* (`record_tombstones`, `license_tombstones`): removed by a
+  restore only when the same restore puts that id back.
+- *The id of a record or licence a restore set aside*: reserved for 30 days
+  (`holder_move_reserved`), while its copy is kept.
+- *A delivery's id and claim code*: made by the registry, never chosen by a holder, and kept with
+  the delivery row.
+- *A receipt's id*: lives in the attestations table, which a change of keys doesn't touch.
+- *Sharing choices and licence notices*: keyed by the record's id, so the record's reservation
+  covers them.
+- *A royalty*: keyed by a party id derived from the proposer, which another key can't produce.
 
 **The design considered and not chosen: indirection.** In that design, rows would name a stable
 holder id instead of the key's digest. A change of keys would only change which key maps to that

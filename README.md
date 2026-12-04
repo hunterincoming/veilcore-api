@@ -744,6 +744,12 @@ minute (otherwise `unknown`), since the anchor time is the operator's report;
 `sealedRelativeToDeletion` compares two times on this registry's own clock. `/health` lists
 `record-tombstones-v1`.
 
+A deleted licence id stays deleted too (since 4 Dec 2026, table `license_tombstones`): `PUT
+/api/licenses` refuses that id per row with `code: "deleted"`, from any holder. So someone who
+deletes a licence can't save the same id again under a second key and keep it from its holder.
+While a change of keys is being reversed, the id of a record or licence the reversal set aside is
+reserved for 30 days: a save of it is refused with `code: "reserved"` (see Changing keys).
+
 ### Obligations (round 3, P5)
 
 `POST /lineage/obligations` `{ record, obligation, beneficiary? }` (holder key) attaches an
@@ -1089,9 +1095,30 @@ Whoever holds the old key can change keys, including someone who should have los
 
 Rows go back by each table's own key, and only the holder's own columns change. Every column of
 every such table has an owner in `holder-move-restore.js` `OWNERSHIP`, and a test checks the list
-against the schema. A copy that can't go back is kept in `holder_move_unrestored`, and `/alerts`
-says `key-restore-failed`. `test/holder-move-property.test.mjs` runs 3,000 seeded random sequences
-against the invariants (`PROPERTY_RUNS`, `PROPERTY_SEED`).
+against the schema. Another test (`test/holder-move-round8.test.mjs`) looks at every column of
+every table: one whose name looks like a holder, or that holds a key's stored form (`h1:…`), must
+be moved by a change of keys or be listed in that test with the reason it isn't. A lab's uploads
+(`lab_results.receiver`) follow its key, so its daily limit doesn't start again when it changes
+keys.
+
+A restore never frees what must stay reserved. A proof code's first holder stays recorded. A
+deleted record or licence id stays deleted unless the restore brings that same id back. The id of
+a row a restore sets aside is reserved for 30 days (`code: "reserved"` on a save). A copy from an
+older snapshot that lacks a column added since leaves that column as it is now.
+
+A copy that can't go back is kept in `holder_move_unrestored`, and `/alerts` says
+`key-restore-failed`. `GET /admin/holder/move/unrestored` lists them. Once the place is free,
+`POST /admin/holder/move/unrestored/:seq/put-back { note }` puts one back, under the key in control
+now. It answers `409 still-taken` while the place is still taken. It is logged.
+
+A paid plan from before the change follows the holder back. A plan bought by the key that took
+over, during the window, stays with that key and isn't handed to the holder. Cancel or refund it
+at the payment provider.
+
+`test/holder-move-property.test.mjs` runs 2,000 seeded random sequences of 30 steps against the
+invariants (`PROPERTY_RUNS`, `PROPERTY_STEPS`, `PROPERTY_SEED`). It fails if the generator stops
+reaching any path (a restore keeping rows for others, a row that can't go back, an undo, a
+put-back and others) as often as it should.
 
 What is kept, and for how long: staged boxes 7 days; a move's snapshot (every row it moved,
 sealed rows still sealed, including a record deleted after the move) 14 days, or longer while a

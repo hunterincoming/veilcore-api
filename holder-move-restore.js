@@ -67,17 +67,31 @@ const OWNERSHIP = {
       breach_at: 'holder', revoked_at: 'holder', line_sig: 'holder',
     },
   },
+  // A tombstone keeps a deleted id reserved: a restore removes one only when it puts that very
+  // id back in the same go (eighth review: a restore never releases what must stay reserved).
   record_tombstones: {
     kind: 'own',
     key: ['id'],
     holderCols: { holder_key: 'holder' },
     columns: { id: 'key', fingerprint: 'holder', deleted_at: 'holder' },
+    reservesFor: { table: 'records', column: 'id' },
   },
+  license_tombstones: {
+    kind: 'own',
+    key: ['id'],
+    holderCols: { holder_key: 'holder' },
+    columns: { id: 'key', deleted_at: 'holder' },
+    reservesFor: { table: 'licenses', column: 'id' },
+  },
+  // The first holder of a proof code keeps it reserved for good: never removed by a restore. A
+  // row a restore would otherwise remove stays, naming the retired key (eighth review KH8-1: a
+  // stranger took the proof code during a hold, and the undo couldn't put the record back).
   fingerprint_holders: {
     kind: 'own',
     key: ['fingerprint'],
     holderCols: { holder_key: 'holder' },
     columns: { fingerprint: 'key', first_at: 'holder' },
+    neverRemove: true,
   },
   transfers: {
     kind: 'shared',
@@ -103,10 +117,21 @@ const OWNERSHIP = {
     // accepted it. A proposal nobody acted on is only the proposer's.
     actedOnByOthers: (row, mine, holderOfRecord) => row.status === 'open' && !!holderOfRecord(row.record) && !mine.has(holderOfRecord(row.record)),
   },
-  billing_ids: { kind: 'follow', holderCols: { holder_key: 'holder' }, columns: { id_digest: 'paddle', created_at: 'paddle' } },
-  // A plan change from the payment provider during a hold must survive (seventh review).
+  // Paid plans follow the key, and a plan change from the payment provider during a hold
+  // survives (seventh review). A plan bought by whoever held the key after the copy was taken
+  // (a leaver, during the window) stays with that key, not handed to the holder (eighth
+  // review): copied only to know which rows were there (onlyCopiedFollow).
+  billing_ids: {
+    kind: 'follow',
+    onlyCopiedFollow: true,
+    key: ['id_digest'],
+    holderCols: { holder_key: 'holder' },
+    columns: { id_digest: 'paddle', created_at: 'paddle' },
+  },
   billing_plans: {
     kind: 'follow',
+    onlyCopiedFollow: true,
+    key: ['subscription_id'],
     holderCols: { holder_key: 'holder' },
     columns: {
       subscription_id: 'paddle', plan: 'paddle', status: 'paddle', period_end: 'paddle', past_due_since: 'paddle',
@@ -125,7 +150,19 @@ const OWNERSHIP = {
     },
   },
   record_timestamp_usage: { kind: 'follow', holderCols: { holder: 'holder' }, columns: { tsa_url: 'system', at: 'system' } },
+  // A lab's uploads, counted per receiving key for its daily limit (lineage/lab-results.mjs):
+  // they follow the lab's key, so a change of keys doesn't reset the limit (eighth review).
+  lab_results: {
+    kind: 'follow',
+    holderCols: { receiver: 'holder' },
+    columns: {
+      id: 'system', transfer_id: 'system', size: 'system', sha256: 'system', attestation_id: 'system',
+      created_at: 'system', replaces: 'system', withdrawn_at: 'system',
+    },
+  },
 };
+/** Own tables whose removed rows keep their id reserved while the copy is kept (holder_move_reserved). */
+const RESERVE_IDS_OF = ['records', 'licenses'];
 /** Put back in this order, so the records trigger finds each first holder already there. */
 const INSERT_FIRST = ['fingerprint_holders'];
 
@@ -156,11 +193,12 @@ const createRestore = (db) => {
     return db.prepare(`SELECT * FROM ${t} WHERE ${hc.map((c) => `${c} = ?`).join(' OR ')}`).all(...hc.map(() => who));
   };
 
-  /** Every row naming `who`, in the tables that are copied (own and shared), as { tbl, row }. */
+  /** Every row naming `who`, in the tables that are copied (own, shared, and follow tables
+   * whose new rows stay), as { tbl, row }. */
   const copyRowsOf = (who) => {
     const out = [];
     for (const { t, o } of present()) {
-      if (o.kind === 'follow') continue;
+      if (o.kind === 'follow' && !o.onlyCopiedFollow) continue;
       for (const row of rowsNaming(t, o, who)) out.push({ tbl: t, row });
     }
     return out;
@@ -179,15 +217,16 @@ const createRestore = (db) => {
    * `before(tbl, row)` is told every row now naming X (as it is, before anything changes);
    * `removed(tbl, row)` every row removed. Answers the counts and the rows that couldn't go back.
    */
-  const restore = ({ X, Y, copies, before = () => {}, removed = () => {} }) => {
+  const restore = ({ X, Y, copies, before = () => {}, removed = () => {}, reserve = () => {}, unreserve = () => {} }) => {
     const byTbl = new Map();
     for (const { tbl, row } of copies) {
-      if (!row || !OWNERSHIP[tbl] || OWNERSHIP[tbl].kind === 'follow') continue;
+      if (!row || !OWNERSHIP[tbl] || (OWNERSHIP[tbl].kind === 'follow' && !OWNERSHIP[tbl].onlyCopiedFollow)) continue;
       if (!byTbl.has(tbl)) byTbl.set(tbl, new Map());
       byTbl.get(tbl).set(nkOf(OWNERSHIP[tbl], row), row);
     }
     const plan = { remove: [], update: [], insert: [] };
     let keptForOthers = 0;
+    let keptReserved = 0;
     const tables = present();
     for (const { t, o, cols } of tables) {
       if (o.kind === 'follow') continue;
@@ -199,6 +238,10 @@ const createRestore = (db) => {
         seen.add(nk);
         const was = tgt.get(nk);
         if (!was) {
+          // Never released: a reserving row stays, naming X (fingerprint_holders always; a
+          // tombstone unless its id is put back below).
+          if (o.neverRemove) { keptReserved++; continue; }
+          if (o.reservesFor && (byTbl.get(o.reservesFor.table)?.has(JSON.stringify([now[o.key[0]]])) !== true)) { keptReserved++; continue; }
           // Made since the copy. Someone else's too: theirs, left as it is.
           const mine = new Set([X, Y]);
           const others = Object.keys(o.holderCols).some((c) => typeof now[c] === 'string' && !mine.has(now[c])) ||
@@ -216,7 +259,9 @@ const createRestore = (db) => {
           if (o.holderCols[c]) continue;
           const owner = o.columns[c];
           if (owner === 'key') continue;
-          if (ours.has(owner)) next[c] = was[c];
+          // Only what the copy has: a copy from an older snapshot may lack a column added since,
+          // which then keeps its value now (never NULL).
+          if (ours.has(owner)) { if (Object.prototype.hasOwnProperty.call(was, c)) next[c] = was[c]; }
           else if (was[c] !== undefined && !same(was[c], now[c])) othersChanged = true;
         }
         // Inside the holder's JSON, what someone else wrote stays as now.
@@ -236,8 +281,11 @@ const createRestore = (db) => {
     for (const { t, o, row } of plan.remove) {
       removed(t, row);
       db.prepare(`DELETE FROM ${t} WHERE ${whereKey(o)}`).run(...keyVals(o, row));
+      // Its id stays reserved while the copy is kept, so nobody else can take it meanwhile.
+      if (RESERVE_IDS_OF.includes(t)) reserve(t, row.id);
     }
     for (const { t, o, cols, row } of plan.update) {
+      if (RESERVE_IDS_OF.includes(t)) unreserve(t, row.id);
       const set = cols.filter((c) => !o.key.includes(c));
       db.prepare(`UPDATE ${t} SET ${set.map((c) => `${c} = ?`).join(', ')} WHERE ${whereKey(o)}`)
         .run(...set.map((c) => row[c] ?? null), ...keyVals(o, row));
@@ -257,20 +305,48 @@ const createRestore = (db) => {
       const use = cols.filter((c) => row[c] !== undefined);
       try {
         db.prepare(`INSERT INTO ${t} (${use.join(', ')}) VALUES (${use.map(() => '?').join(', ')})`).run(...use.map((c) => row[c]));
+        if (RESERVE_IDS_OF.includes(t)) unreserve(t, row.id);
         restored++;
       } catch (e) {
         unrestored.push({ tbl: t, row, reason: String(e?.message ?? e).slice(0, 200) });
       }
     }
-    // What only follows the key.
+    // What only follows the key. For a table whose new rows stay (a plan bought after the copy),
+    // only the rows the copy had follow.
+    let keptWithKey = 0;
     for (const { t, o } of tables) {
       if (o.kind !== 'follow') continue;
-      for (const c of Object.keys(o.holderCols)) db.prepare(`UPDATE ${t} SET ${c} = ? WHERE ${c} = ?`).run(Y, X);
+      for (const c of Object.keys(o.holderCols)) {
+        if (!o.onlyCopiedFollow) {
+          db.prepare(`UPDATE ${t} SET ${c} = ? WHERE ${c} = ?`).run(Y, X);
+          continue;
+        }
+        const had = byTbl.get(t) ?? new Map();
+        for (const row of db.prepare(`SELECT * FROM ${t} WHERE ${c} = ?`).all(X)) {
+          before(t, row);
+          if (had.has(nkOf(o, row))) db.prepare(`UPDATE ${t} SET ${c} = ? WHERE ${whereKey(o)}`).run(Y, ...keyVals(o, row));
+          else keptWithKey++;
+        }
+      }
     }
-    return { restored, removed: plan.remove.length, keptForOthers, unrestored };
+    return { restored, removed: plan.remove.length, keptForOthers, keptReserved, keptWithKey, unrestored };
   };
 
-  return { restore, copyRowsOf, present };
+  /** One copy put back as it is (an operator's put-back of a kept copy): ok, or why not. */
+  const putBackOne = (tbl, row) => {
+    const o = OWNERSHIP[tbl];
+    if (!o || o.kind === 'follow' || !row) return { ok: false, reason: 'not a table copies go back to' };
+    if (db.prepare(`SELECT 1 FROM ${tbl} WHERE ${whereKey(o)}`).get(...keyVals(o, row))) return { ok: false, reason: 'its key is still taken by another row' };
+    const cols = columnsOf(tbl).filter((c) => row[c] !== undefined);
+    try {
+      db.prepare(`INSERT INTO ${tbl} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...cols.map((c) => row[c]));
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, reason: String(e?.message ?? e).slice(0, 200) };
+    }
+  };
+
+  return { restore, copyRowsOf, present, putBackOne };
 };
 
 const same = (a, b) => {
@@ -291,4 +367,4 @@ const overlayJson = (base, from, paths) => {
   return JSON.stringify(b);
 };
 
-module.exports = { OWNERSHIP, createRestore, toJson, fromJson };
+module.exports = { OWNERSHIP, RESERVE_IDS_OF, createRestore, toJson, fromJson };

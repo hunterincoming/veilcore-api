@@ -349,9 +349,10 @@ test('B1: a hijacked change is reversed in two steps, held for the rightful new 
   assert.equal(back.status, 200, JSON.stringify(back.json));
   assert.deepEqual(back.json.records, { atMove: 2, now: 2 });
   assert.deepEqual(back.json.licences, { atMove: 1, now: 1 });
-  // Removed: the leaver's own record and its first-holder row (seventh review: rows put back to
-  // the snapshot are changed in place, not removed and put back).
-  assert.equal(back.json.quarantinedRows, 2, JSON.stringify(back.json));
+  // Removed: the leaver's own record (seventh review: rows put back to the snapshot are changed in
+  // place). Its proof code's first-holder row stays, reserved for the retired key (eighth review:
+  // a restore never releases what must stay reserved).
+  assert.equal(back.json.quarantinedRows, 1, JSON.stringify(back.json));
   // The leaver's own record is kept in quarantine, never deleted.
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM holder_move_quarantine WHERE tbl = 'records' AND json_extract(row_json, '$.id') = 'MOVE-G-LEAVER'").get().n, 1);
 

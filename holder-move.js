@@ -59,7 +59,7 @@
 
 const { storedHolderKey, HOLDER_KEY_COLUMNS } = require('./holder-key.js');
 const { sealedProblem, boxOf } = require('./sealed.js');
-const { createRestore, toJson, fromJson } = require('./holder-move-restore.js');
+const { createRestore, toJson, fromJson, OWNERSHIP, RESERVE_IDS_OF } = require('./holder-move-restore.js');
 
 const HEX64 = /^[0-9a-fA-F]{64}$/;
 /** Rows one staging request may carry. A large set is sent in several. */
@@ -100,6 +100,10 @@ const MOVE_COLUMNS = [
   ['license_notices', 'holder_key'],
   ['record_timestamps', 'holder'],
   ['record_timestamp_usage', 'holder'],
+  // Deleted licence ids (tombstones.js) and a lab's uploads (lineage/lab-results.mjs, the daily
+  // limit per receiving key): eighth review.
+  ['license_tombstones', 'holder_key'],
+  ['lab_results', 'receiver'],
 ];
 /**
  * The order a snapshot goes back in: fingerprint_holders before records, so the records trigger
@@ -177,6 +181,14 @@ const createHolderMove = (db) => {
       tbl          TEXT NOT NULL,
       row_json     TEXT NOT NULL,
       at           INTEGER NOT NULL
+    );
+    -- Ids of rows a restore removed, kept off limits while their copy is kept: a save of one is
+    -- refused, so nobody can take it before an undo puts the row back (eighth review).
+    CREATE TABLE IF NOT EXISTS holder_move_reserved (
+      tbl    TEXT NOT NULL,
+      id     TEXT NOT NULL,
+      until  INTEGER NOT NULL,
+      PRIMARY KEY (tbl, id)
     );
     -- A copy that couldn't go back (its key taken by another row): kept, never swept, and shown
     -- on /alerts until the operator deals with it (holder-move-restore.js).
@@ -259,6 +271,14 @@ const createHolderMove = (db) => {
   const restorer = createRestore(db);
   const addUnrestored = db.prepare('INSERT INTO holder_move_unrestored (action_id, for_key, tbl, row_json, reason, at) VALUES (?,?,?,?,?,?)');
   const unrestoredCount = db.prepare('SELECT COUNT(*) AS n FROM holder_move_unrestored');
+  const reserveId = db.prepare('INSERT OR REPLACE INTO holder_move_reserved (tbl, id, until) VALUES (?,?,?)');
+  const unreserveId = db.prepare('DELETE FROM holder_move_reserved WHERE tbl = ? AND id = ?');
+  const reservedId = db.prepare('SELECT 1 FROM holder_move_reserved WHERE tbl = ? AND id = ? AND until > ?');
+  const dropOldReserved = db.prepare('DELETE FROM holder_move_reserved WHERE until < ?');
+  const reserving = (now) => ({
+    reserve: (tbl, id) => reserveId.run(tbl, String(id), now + QUARANTINE_TTL_MS),
+    unreserve: (tbl, id) => unreserveId.run(tbl, String(id)),
+  });
   /** What couldn't go back, kept aside; answered by table. */
   const keepUnrestored = (actionId, forKey, list, now) => {
     const byTable = {};
@@ -552,6 +572,7 @@ const createHolderMove = (db) => {
           copies: snapshot.map((s) => ({ tbl: s.tbl, row: fromJson(s.row_json) })),
           before: (tbl, row) => addBefore.run(id, tbl, toJson(row), now),
           removed: (tbl, row) => quarantine.run(id, r.to_key, tbl, toJson(row), now),
+          ...reserving(now),
         });
         const restored = res.restored;
         const notRestored = keepUnrestored(id, r.from_key, res.unrestored, now);
@@ -623,6 +644,7 @@ const createHolderMove = (db) => {
         staged: dropOld.run(now - STAGE_TTL_MS).changes,
         snapshots: dropOldSnaps.run(now - REVERSAL_WINDOW_MS, now - REVERSAL_EXPIRY_MS).changes,
         quarantine: dropOldQuarantine.run(now - QUARANTINE_TTL_MS).changes + dropOldBefore.run(now - QUARANTINE_TTL_MS).changes,
+        reserved: dropOldReserved.run(now).changes,
       };
     },
 
@@ -631,6 +653,46 @@ const createHolderMove = (db) => {
 
     /** Copies that couldn't go back and are kept aside (for /alerts): the operator must look. */
     unrestored: () => unrestoredCount.get().n,
+
+    /** Whether a save of this id must be refused: a restore removed it and may put it back. */
+    isReserved: (tbl, id, now = Date.now()) => typeof id === 'string' && !!reservedId.get(tbl, id, now),
+
+    /** Operator: the copies kept aside, oldest first (stored keys, never keys). */
+    unrestoredList() {
+      return db.prepare('SELECT seq, action_id, for_key, tbl, row_json, reason, at FROM holder_move_unrestored ORDER BY seq').all()
+        .map((u) => ({ seq: u.seq, action: u.action_id, for: u.for_key, table: u.tbl, row: fromJson(u.row_json), reason: u.reason, at: new Date(u.at).toISOString() }));
+    },
+
+    /**
+     * Operator: put one kept copy back, once its key is free (after you moved or removed whatever
+     * took it), with a note; logged. Answers 409 while the key is still taken; nothing changes.
+     * On success the copy leaves the unrestored table.
+     */
+    putBackUnrestored({ seq, note } = {}, now = Date.now()) {
+      if (typeof note !== 'string' || !note.trim() || note.length > 500) return { status: 400, error: 'note is required, at most 500 characters' };
+      return db.transaction(() => {
+        const u = db.prepare('SELECT * FROM holder_move_unrestored WHERE seq = ?').get(Number(seq));
+        if (!u) return { status: 404, error: 'no copy kept aside with that number' };
+        // Under the key in control now: the one it was kept for, or where that key has moved
+        // since (a holder who finished their change of keys meanwhile). Its box stays sealed as
+        // it was, for the key it was saved under (docs/reverse-a-key-change.md).
+        let live = u.for_key;
+        for (let i = 0, seen = new Set(); i < 50 && !seen.has(live); i++) {
+          seen.add(live);
+          const m = movedTo.get(live);
+          if (!m) break;
+          live = m.to_key;
+        }
+        const row = fromJson(u.row_json);
+        for (const c of Object.keys(OWNERSHIP[u.tbl]?.holderCols ?? {})) if (row && row[c] === u.for_key) row[c] = live;
+        const res = restorer.putBackOne(u.tbl, row);
+        if (!res.ok) return { status: 409, error: `it still can’t go back: ${res.reason}`, code: 'still-taken' };
+        db.prepare('DELETE FROM holder_move_unrestored WHERE seq = ?').run(u.seq);
+        if (RESERVE_IDS_OF.includes(u.tbl) && row?.id) unreserveId.run(u.tbl, row.id);
+        log.run(now, 'unrestored-put-back', u.for_key, live, JSON.stringify({ seq: u.seq, table: u.tbl, note: note.trim() }));
+        return { putBack: true, table: u.tbl, ...(live !== u.for_key ? { underNewerKey: true } : {}) };
+      }).immediate();
+    },
 
     /** Holds still open after HOLD_ALERT_MS (for /alerts): someone should finish or release them. */
     oldHolds: (now = Date.now()) => oldHolds.get(HOLD_OPEN, now - HOLD_ALERT_MS).n,
@@ -707,6 +769,7 @@ const createHolderMove = (db) => {
           copies: back,
           before: (tbl, row) => snap.run(K, tbl, toJson(row), now),
           removed: (tbl, row) => quarantine.run(id, K, tbl, toJson(row), now),
+          ...reserving(now),
         });
         const restored = res.restored;
         const notRestored = keepUnrestored(id, N, res.unrestored, now);

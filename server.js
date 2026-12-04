@@ -1423,6 +1423,19 @@ app.post('/admin/holder/move/undo/:id/cancel', (req, res) => {
   const { status, ...out } = holderMove.cancelUndo(req.params.id);
   res.status(status ?? 200).json(out);
 });
+/**
+ * Registry operator only: the copies a reversal or an undo couldn't put back, and putting one
+ * back once its key is free ({ note }); logged. /alerts says key-restore-failed while any is kept.
+ */
+app.get('/admin/holder/move/unrestored', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  res.json({ unrestored: holderMove.unrestoredList() });
+});
+app.post('/admin/holder/move/unrestored/:seq/put-back', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.putBackUnrestored({ seq: req.params.seq, note: req.body?.note });
+  res.status(status ?? 200).json(out);
+});
 /** Registry operator only: end a hold ({ from, note }). Holds have no end time of their own. */
 app.post('/admin/holder/move/hold/release', (req, res) => {
   if (!requireOperator(req, res)) return;
@@ -1521,6 +1534,7 @@ app.put('/api/records', (req, res) => {
     const problem = recordRowProblem(item);
     if (problem) rejected.push({ id: item.id.slice(0, 128), reason: problem });
     else if (tombstones.isDeleted(item.id)) rejected.push(tombstones.refusal(item.id));
+    else if (holderMove.isReserved('records', item.id) && !holderOfId.get(item.id)) rejected.push(tombstones.reservedRefusal(item.id));
     else shaped.push(item);
   }
 
@@ -1978,6 +1992,10 @@ app.put('/api/records/dating', (req, res) => {
       seen.add(item.id);
       if (tombstones.isDeleted(item.id)) {
         rejected.push(tombstones.refusal(item.id));
+        continue;
+      }
+      if (holderMove.isReserved('records', item.id) && !holderOfId.get(item.id)) {
+        rejected.push(tombstones.reservedRefusal(item.id));
         continue;
       }
       const owner = holderOfId.get(item.id);
@@ -2740,6 +2758,10 @@ app.put('/api/licenses', (req, res) => {
   for (const item of req.body) {
     const problem = licenceRowProblem(item);
     if (problem) rejected.push({ id: typeof item?.id === 'string' ? item.id.slice(0, 128) : null, reason: problem });
+    // A deleted licence id stays deleted, and one a change-of-keys restore holds back can't be
+    // taken (tombstones.js, holder-move.js; eighth review).
+    else if (tombstones.licenceDeleted(item.id)) rejected.push(tombstones.licenceRefusal(item.id));
+    else if (holderMove.isReserved('licenses', item.id) && !db.prepare('SELECT 1 FROM licenses WHERE id = ?').get(item.id)) rejected.push(tombstones.reservedRefusal(item.id));
     else valid.push(item);
   }
   // The same byte ceiling as records, counted separately (deep dive, 8 Oct 2026).
@@ -2823,7 +2845,14 @@ app.delete('/api/licenses', (req, res) => {
   const removed = [];
   const notYours = [];
   db.transaction((list) => {
-    for (const id of list) (del.run(id, holder).changes > 0 ? removed : notYours).push(id);
+    const t = Date.now();
+    for (const id of list) {
+      if (del.run(id, holder).changes > 0) {
+        removed.push(id);
+        // Deleted for good: its id can't be saved again, by anyone (tombstones.js).
+        tombstones.markLicence(id, holder, t);
+      } else notYours.push(id);
+    }
   })(ids);
   res.json({
     ok: notYours.length === 0,
