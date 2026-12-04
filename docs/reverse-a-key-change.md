@@ -117,9 +117,18 @@ If you reversed the wrong side (the leaver convinced you, and the association's 
 rightful one), undo it. Same two steps, an hour apart, and logged:
 
 ```
-POST /admin/holder/move/reverse/<reversal id>/undo   { "note": "<who asked, how it was confirmed>" }
+POST /admin/holder/move/reverse/<reversal id>/undo   { "to": "<the key that gets the records back, h1:…>",
+                                                       "acknowledge": "<newer reversal id, only if there is one>",
+                                                       "note": "<who asked, how it was confirmed>" }
 POST /admin/holder/move/undo/<undo id>/confirm        (or .../cancel)
 ```
+
+`to` is required: the association's new key (stored form), the one the reversal took the
+records from. If it isn't the key this reversal would give them back to, the request is refused
+(`409 to-mismatch`, with `givesBackTo`): check the reversal id, so you never hand the records to
+the leaver by picking the wrong reversal. If a newer reversal of the same old key is in force, the
+request is refused (`409 newer-reversal`, with `newer`) unless you name that reversal in
+`acknowledge`, to show you know of it.
 
 `/alerts` shows `key-reversal-pending` in between. Confirming:
 - takes what the old key holds now into quarantine, and keeps it as a snapshot, so the undo can
@@ -127,6 +136,11 @@ POST /admin/holder/move/undo/<undo id>/confirm        (or .../cancel)
 - puts back everything the reversal took from the association's new key, as it was, including
   records it made after its change;
 - moves rows the reversal kept for other people back under that key;
+- **keeps what other people did during the hold as they left it.** A delivery someone took and a
+  royalty someone accepted while the records were held stay taken and accepted, moved under the
+  association's key, the same rule a reversal follows. So an undo doesn't bring back the
+  records exactly as they were before the reversal: check `keptForOthers` in the answer, and
+  tell the association about those;
 - un-retires that key and retires the old key to it again, and ends the hold.
 
 It's possible only while what the reversal took is still kept (30 days) and the old key is still

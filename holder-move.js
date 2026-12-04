@@ -179,6 +179,8 @@ const createHolderMove = (db) => {
     CREATE TABLE IF NOT EXISTS holder_move_undos (
       id            TEXT PRIMARY KEY,
       reversal_id   TEXT NOT NULL,
+      -- A newer reversal of the same old key the operator named, to show they knew of it.
+      ack           TEXT,
       note          TEXT NOT NULL,
       requested_at  INTEGER NOT NULL,
       state         TEXT NOT NULL,
@@ -247,6 +249,9 @@ const createHolderMove = (db) => {
   const undoById = db.prepare('SELECT * FROM holder_move_undos WHERE id = ?');
   const undoPendingFor = db.prepare("SELECT id FROM holder_move_undos WHERE reversal_id = ? AND state = 'requested' AND requested_at > ?");
   const undoPendingAll = db.prepare("SELECT COUNT(*) AS n FROM holder_move_undos WHERE state = 'requested' AND requested_at > ?");
+  /** A reversal of the same old key carried out after this one (the one in force), or undefined. */
+  const newerReversal = (r) => db.prepare(`SELECT id FROM holder_move_reversals WHERE from_key = ? AND state = 'done' AND id != ?
+    AND done_at >= ? ORDER BY done_at DESC LIMIT 1`).get(r.from_key, r.id, r.done_at);
   const lastReversalOf = db.prepare("SELECT to_key FROM holder_move_reversals WHERE from_key = ? AND state = 'done' ORDER BY done_at DESC LIMIT 1");
   const dropHold = db.prepare('DELETE FROM holder_move_holds WHERE from_key = ?');
   const receivedAt = db.prepare('SELECT MAX(moved_at) AS at FROM holder_moves WHERE to_key = ? AND by_operator = 0');
@@ -264,9 +269,64 @@ const createHolderMove = (db) => {
   const endReversal = db.prepare('UPDATE holder_move_reversals SET state = ?, done_at = ? WHERE id = ?');
 
   const parse = (s) => { try { return JSON.parse(s); } catch { return null; } };
+  /**
+   * THE rule for what someone else did, shared by a reversal and an undo (sixth review: the undo
+   * had its own copy, without it, and wiped what others did during the hold). Rows are about to be
+   * put back from copies (a move's snapshot, or what a reversal quarantined). A row someone else
+   * changed since its copy was taken stays exactly as they left it: a delivery a buyer took (its
+   * claimed_by now a key outside the change), or an obligation a record's holder accepted
+   * (proposed then, open now). Putting the copy back would let the delivery be taken twice, or
+   * undo the acceptance. `mine` is the two keys of the change.
+   */
+  const changedByOthers = (tbl, now, was, mine) => {
+    if (!was) return false;
+    if (tbl === 'transfers') {
+      return typeof now.claimed_by === 'string' && now.claimed_by !== was.claimed_by && !mine.has(now.claimed_by);
+    }
+    if (tbl === 'obligations_v2') return was.status === 'proposed' && now.status === 'open';
+    return false;
+  };
+  /**
+   * Applies the rule: of `current` (rows naming `heldBy`), those changed by others since their copy
+   * in `copies` (Map of table and rowid to row) are kept as they are and moved to `backTo`. A
+   * delivery kept as taken also left its note in the sender's record; `notes()` puts it back on
+   * the record once that is restored, so the two agree. Returns the kept rows and their keys.
+   */
+  const keepOthersChanges = (current, copies, heldBy, backTo) => {
+    const mine = new Set([heldBy, backTo]);
+    const kept = current.filter(({ tbl, row }) => changedByOthers(tbl, row, copies.get(`${tbl}\0${row.__rowid}`), mine));
+    for (const { tbl, row } of kept) {
+      for (const [t, c] of presentColumns()) {
+        if (t === tbl) db.prepare(`UPDATE ${t} SET ${c} = ? WHERE rowid = ? AND ${c} = ?`).run(backTo, row.__rowid, heldBy);
+      }
+    }
+    const notes = kept.filter(({ tbl }) => tbl === 'transfers').map(({ row }) => {
+      const src = current.find((x) => x.tbl === 'records' && x.row.id === row.source_record);
+      const att = src ? parse(src.row.body)?.attestation : undefined;
+      return att && att.transferId === row.id ? { id: row.source_record, att } : null;
+    }).filter(Boolean);
+    return {
+      kept,
+      keptKeys: new Set(kept.map(({ tbl, row }) => `${tbl}\0${row.__rowid}`)),
+      notes: () => {
+        for (const n of notes) {
+          db.prepare("UPDATE records SET body = json_set(body, '$.attestation', json(?)) WHERE id = ? AND holder_key = ?")
+            .run(JSON.stringify(n.att), n.id, backTo);
+        }
+      },
+    };
+  };
+  /** Copies by table and rowid. */
+  const byRowid = (rows) => new Map(rows.map(({ tbl, row }) => [`${tbl}\0${row?.__rowid}`, row]));
+
   /** Why reversal `r` can't be undone now, or null. */
-  const undoProblem = (r, now) => {
+  const undoProblem = (r, now, acknowledge) => {
     if (!r || r.state !== 'done') return { status: 409, error: 'that reversal is not in force', code: 'no-reversal' };
+    // A newer reversal of the same old key is in force: refused unless the operator names it.
+    const newer = newerReversal(r);
+    if (newer && acknowledge !== newer.id) {
+      return { status: 409, error: 'a newer reversal of the same old key is in force; name it in acknowledge if you mean to undo this older one', code: 'newer-reversal', newer: newer.id };
+    }
     if (!db.prepare('SELECT 1 FROM holder_move_quarantine WHERE reversal_id = ? LIMIT 1').get(r.id)) {
       return { status: 409, error: 'what that reversal took is no longer kept (30 days), so it can’t be undone', code: 'too-old' };
     }
@@ -538,44 +598,16 @@ const createHolderMove = (db) => {
         // and the sender's record says so; reopening it would let it be taken twice), and one the
         // receiving key sent that someone took stays theirs. Left as it is, naming a key that
         // opens nothing from now on.
-        const snapRows = new Map(snapshot.map((s) => {
-          const row = parse(s.row_json);
-          return [`${s.tbl}\0${row?.__rowid}`, row];
-        }));
+        const snapRows = byRowid(snapshot.map((s) => ({ tbl: s.tbl, row: parse(s.row_json) })));
         const othersToo = (tbl, row) =>
           tbl === 'transfers' && !snapRows.has(`${tbl}\0${row.__rowid}`) &&
           [row.from_holder, row.claimed_by].some((k) => typeof k === 'string' && k !== r.to_key && k !== r.from_key);
-        // A row the move brought that someone else changed since (fourth review): kept as they left
-        // it, back under the old key, never quarantined or put back as it was. Putting it back
-        // reopened a delivery a buyer had already taken, so it could be taken twice, and would undo
-        // an obligation a record's holder had accepted.
-        const touchedByOthers = (tbl, row) => {
-          const was = snapRows.get(`${tbl}\0${row.__rowid}`);
-          if (!was) return false;
-          if (tbl === 'transfers') {
-            return typeof row.claimed_by === 'string' && row.claimed_by !== was.claimed_by &&
-              row.claimed_by !== r.to_key && row.claimed_by !== r.from_key;
-          }
-          if (tbl === 'obligations_v2') return was.status === 'proposed' && row.status === 'open';
-          return false;
-        };
+        // A row the move brought that someone else changed since (fourth review): the shared rule
+        // (keepOthersChanges), the same one an undo uses.
         const all = rowsOf(r.to_key);
-        const kept = all.filter(({ tbl, row }) => touchedByOthers(tbl, row));
-        const taken = all.filter(({ tbl, row }) => !othersToo(tbl, row) && !touchedByOthers(tbl, row));
+        const { kept, keptKeys, notes } = keepOthersChanges(all, snapRows, r.to_key, r.from_key);
+        const taken = all.filter(({ tbl, row }) => !othersToo(tbl, row) && !keptKeys.has(`${tbl}\0${row.__rowid}`));
         const keptForOthers = all.length - taken.length;
-        const keptKeys = new Set(kept.map(({ tbl, row }) => `${tbl}\0${row.__rowid}`));
-        for (const { tbl, row } of kept) {
-          for (const [t, c] of presentColumns()) {
-            if (t === tbl) db.prepare(`UPDATE ${t} SET ${c} = ? WHERE rowid = ? AND ${c} = ?`).run(r.from_key, row.__rowid, r.to_key);
-          }
-        }
-        // A delivery kept as taken also left its note in the sender's record ("taken by a holder of
-        // the code"): put back with the record, so the two agree.
-        const notes = kept.filter(({ tbl }) => tbl === 'transfers').map(({ row }) => {
-          const src = all.find((x) => x.tbl === 'records' && x.row.id === row.source_record);
-          const att = src ? parse(src.row.body)?.attestation : undefined;
-          return att && att.transferId === row.id ? { id: row.source_record, att } : null;
-        }).filter(Boolean);
         for (const { tbl, row } of taken) {
           quarantine.run(id, r.from_key, tbl, json(row), now);
           db.prepare(`DELETE FROM ${tbl} WHERE rowid = ?`).run(row.__rowid);
@@ -590,10 +622,7 @@ const createHolderMove = (db) => {
           if (putBack(tbl, row)) restored++;
           else notRestored[tbl] = (notRestored[tbl] ?? 0) + 1;
         }
-        for (const n of notes) {
-          db.prepare("UPDATE records SET body = json_set(body, '$.attestation', json(?)) WHERE id = ? AND holder_key = ?")
-            .run(JSON.stringify(n.att), n.id, r.from_key);
-        }
+        notes();
         const after = {
           records: db.prepare('SELECT COUNT(*) AS n FROM records WHERE holder_key = ?').get(r.from_key).n,
           licences: db.prepare('SELECT COUNT(*) AS n FROM licenses WHERE holder_key = ?').get(r.from_key).n,
@@ -677,17 +706,22 @@ const createHolderMove = (db) => {
      * wrong party already finished their move, reverse that move first; the old key is then held
      * again. Nothing changes until confirmUndo, no sooner than an hour later; /alerts shows it.
      */
-    requestUndo({ reversal, note } = {}, now = Date.now()) {
+    requestUndo({ reversal, to, acknowledge, note } = {}, now = Date.now()) {
       if (typeof note !== 'string' || !note.trim() || note.length > 500) return { status: 400, error: 'note is required (who asked, how it was confirmed), at most 500 characters' };
+      if (typeof to !== 'string' || !STORED.test(to)) return { status: 400, error: 'to is required: the stored key (h1:…) that gets the records back', code: 'to-required' };
       return db.transaction(() => {
         const r = typeof reversal === 'string' ? reversalById.get(reversal) : undefined;
         if (!r || r.state !== 'done') return { status: 404, error: 'no reversal carried out with that id', code: 'no-reversal' };
-        const bad = undoProblem(r, now);
+        // The key the records go back to, named by the operator (sixth review: an undo of the
+        // wrong reversal handed them back to the leaver). It must be the one this reversal took
+        // them from.
+        if (to !== r.to_key) return { status: 409, error: 'undoing this reversal gives the records back to a different key than the one you named; check the reversal id', code: 'to-mismatch', givesBackTo: r.to_key };
+        const bad = undoProblem(r, now, acknowledge);
         if (bad) return bad;
         if (undoPendingFor.get(r.id, now - REVERSAL_EXPIRY_MS)) return { status: 409, error: 'an undo of this reversal is already waiting', code: 'pending' };
         const id = `UNDO-${require('node:crypto').randomBytes(8).toString('hex').toUpperCase()}`;
-        db.prepare("INSERT INTO holder_move_undos (id, reversal_id, note, requested_at, state) VALUES (?,?,?,?,'requested')").run(id, r.id, note.trim(), now);
-        log.run(now, 'unreverse-requested', r.from_key, r.to_key, JSON.stringify({ id, reversal: r.id, note: note.trim() }));
+        db.prepare("INSERT INTO holder_move_undos (id, reversal_id, ack, note, requested_at, state) VALUES (?,?,?,?,?,'requested')").run(id, r.id, acknowledge ?? null, note.trim(), now);
+        log.run(now, 'unreverse-requested', r.from_key, r.to_key, JSON.stringify({ id, reversal: r.id, ...(acknowledge ? { acknowledge } : {}), note: note.trim() }));
         return { requested: true, id, confirmAfter: new Date(now + REVERSAL_DELAY_MS).toISOString(), expiresAt: new Date(now + REVERSAL_EXPIRY_MS).toISOString() };
       }).immediate();
     },
@@ -721,12 +755,16 @@ const createHolderMove = (db) => {
           return { status: 410, error: 'this undo was asked for too long ago; ask again', code: 'expired' };
         }
         const r = reversalById.get(u.reversal_id);
-        const bad = undoProblem(r, now);
+        const bad = undoProblem(r, now, u.ack ?? undefined);
         if (bad) return bad;
         const K = r.from_key;
         const N = r.to_key;
+        const back = quarantinedOf.all(r.id).map((q) => ({ tbl: q.tbl, row: parse(q.row_json) }));
+        // What others did during the hold stays as they left it: the same rule a reversal uses.
+        const { keptKeys: othersKept, notes } = keepOthersChanges(rowsOf(K), byRowid(back), K, N);
         // What the old key holds now: kept, and snapshotted, so this can be reversed again. Not the
-        // rows the reversal kept for others: those only go back under the receiving key, below.
+        // rows kept for others (by the reversal, or just now): those only go back under the
+        // receiving key.
         const keptRows = new Set(keptOf.all(r.id).map((k) => `${k.tbl}\0${k.row_rowid}`));
         const current = rowsOf(K).filter(({ tbl, row }) => !keptRows.has(`${tbl}\0${row.__rowid}`));
         dropSnap.run(K);
@@ -735,15 +773,16 @@ const createHolderMove = (db) => {
           snap.run(K, tbl, json(row), now);
           db.prepare(`DELETE FROM ${tbl} WHERE rowid = ?`).run(row.__rowid);
         }
-        // What the reversal took, back as it was.
-        const back = quarantinedOf.all(r.id).map((q) => ({ tbl: q.tbl, row: parse(q.row_json) }));
+        // What the reversal took, back as it was, but for rows others changed since.
         back.sort((a, b) => (RESTORE_FIRST.includes(b.tbl) ? 1 : 0) - (RESTORE_FIRST.includes(a.tbl) ? 1 : 0));
         let restored = 0;
         const notRestored = {};
         for (const { tbl, row } of back) {
+          if (othersKept.has(`${tbl}\0${row?.__rowid}`)) continue;
           if (putBack(tbl, row)) restored++;
           else notRestored[tbl] = (notRestored[tbl] ?? 0) + 1;
         }
+        notes();
         dropQuarantined.run(r.id);
         // Rows kept for others go back under the receiving key.
         for (const k of keptOf.all(r.id)) {
@@ -762,6 +801,7 @@ const createHolderMove = (db) => {
           restoredRows: restored,
           ...(Object.keys(notRestored).length ? { notRestored } : {}),
           quarantinedRows: current.length,
+          ...(othersKept.size ? { keptForOthers: othersKept.size } : {}),
           records: db.prepare('SELECT COUNT(*) AS n FROM records WHERE holder_key = ?').get(N).n,
           licences: db.prepare('SELECT COUNT(*) AS n FROM licenses WHERE holder_key = ?').get(N).n,
         };

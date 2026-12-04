@@ -1404,12 +1404,13 @@ app.post('/admin/holder/move/hold', (req, res) => {
 });
 /**
  * Registry operator only: undo a reversal made by mistake (fifth review), in two steps an hour
- * apart like a reversal: POST /admin/holder/move/reverse/:id/undo { note } asks;
+ * apart like a reversal: POST /admin/holder/move/reverse/:id/undo { to, acknowledge?, note } asks
+ * (`to`: the stored key that gets the records back; `acknowledge`: a newer reversal's id, if any);
  * POST /admin/holder/move/undo/:id/confirm carries it out; .../cancel drops it.
  */
 app.post('/admin/holder/move/reverse/:id/undo', (req, res) => {
   if (!requireOperator(req, res)) return;
-  const { status, ...out } = holderMove.requestUndo({ reversal: req.params.id, note: req.body?.note });
+  const { status, ...out } = holderMove.requestUndo({ reversal: req.params.id, to: req.body?.to, acknowledge: req.body?.acknowledge, note: req.body?.note });
   res.status(status ?? 200).json(out);
 });
 app.post('/admin/holder/move/undo/:id/confirm', (req, res) => {

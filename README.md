@@ -1077,7 +1077,10 @@ Whoever holds the old key can change keys, including someone who should have los
   an obligation a record's holder then accepted, and deliveries between the other key and someone
   else. The rest goes into quarantine.
 - A reversal made by mistake can be undone in the same two steps:
-  `POST /admin/holder/move/reverse/:id/undo`, then `/admin/holder/move/undo/:id/confirm`. This is
+  `POST /admin/holder/move/reverse/:id/undo { to, acknowledge?, note }`, then
+  `/admin/holder/move/undo/:id/confirm`. `to` names the key that gets the records back, and a
+  newer reversal of the same old key must be named in `acknowledge`. What others did meanwhile
+  (a delivery taken, a royalty accepted) stays, by the same rule a reversal uses. This is
   possible while its quarantine is kept and the old key is still held.
 - A hold can't be pointed at a retired key, or at either key of the change. `/alerts` says
   `key-hold-old` for a hold open over 30 days.

@@ -176,7 +176,7 @@ test('a reversal made by mistake is undone: what the rightful holder made comes 
   // Asking: operator only, a note, nothing changes, /alerts says so, not before the hour.
   assert.equal((await call('POST', `/admin/holder/move/reverse/${rid}/undo`, undefined, { note: 'x' })).status, 401);
   assert.equal((await op(`/admin/holder/move/reverse/${rid}/undo`, {})).status, 400);
-  const asked = await op(`/admin/holder/move/reverse/${rid}/undo`, { note: 'ticket 5: reversed the wrong side, confirmed by phone' });
+  const asked = await op(`/admin/holder/move/reverse/${rid}/undo`, { to: storedHolderKey(N), note: 'ticket 5: reversed the wrong side, confirmed by phone' });
   assert.equal(asked.status, 200, JSON.stringify(asked.json));
   assert.match(asked.json.id, /^UNDO-/);
   assert.equal((await call('GET', '/api/records', N)).status, 410);
@@ -214,7 +214,7 @@ test('an undo is refused once the old key moved on, or once what the reversal to
   // The wrong party finishes its move first.
   await siteStages(K, kv, X, randomBytes(32));
   assert.equal((await call('POST', '/api/holder/move', K, { to: X })).status, 200);
-  const moved = await op(`/admin/holder/move/reverse/${rid}/undo`, { note: 'ticket 6' });
+  const moved = await op(`/admin/holder/move/reverse/${rid}/undo`, { to: storedHolderKey(N), note: 'ticket 6' });
   assert.equal(moved.status, 409);
   assert.equal(moved.json.code, 'moved-on');
 
@@ -224,10 +224,10 @@ test('an undo is refused once the old key moved on, or once what the reversal to
   assert.equal((await call('POST', '/api/holder/move', K2, { to: N2 })).status, 200);
   assert.equal((await reverse({ from: storedHolderKey(K2), allowTo: storedHolderKey(key()) })).status, 200);
   createHolderMove(db).sweep(Date.now() + 31 * DAY);
-  const old = await op(`/admin/holder/move/reverse/${reversalIdOf(K2)}/undo`, { note: 'ticket 7' });
+  const old = await op(`/admin/holder/move/reverse/${reversalIdOf(K2)}/undo`, { to: storedHolderKey(N2), note: 'ticket 7' });
   assert.equal(old.status, 409);
   assert.equal(old.json.code, 'too-old');
-  assert.equal((await op('/admin/holder/move/reverse/REV-NONE/undo', { note: 'x' })).status, 404);
+  assert.equal((await op('/admin/holder/move/reverse/REV-NONE/undo', { to: storedHolderKey(key()), note: 'x' })).status, 404);
 });
 
 test('a hold can’t be pointed at a retired key, or at one of the two keys in the change', async () => {
