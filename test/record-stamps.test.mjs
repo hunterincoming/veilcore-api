@@ -487,9 +487,11 @@ const call = async (method, path, holder, body) => {
   return { status: res.status, json, headers: res.headers };
 };
 
-const stampedSoon = (fp) =>
+// A record's own timestamp is its holder's (Argentina red team S1, 3 Dec 2026): asked with the
+// holder's key here; a stranger is answered as for no timestamp (the test after these).
+const stampedSoon = (fp, holder) =>
   waitFor(`a timestamp for ${fp.slice(0, 8)}`, async () => {
-    const r = await call('GET', `/proof/${fp}/instant`);
+    const r = await call('GET', `/proof/${fp}/instant`, holder);
     return r.status === 200 ? r : r.status === 202 ? false : { failed: r };
   }, { within: 30_000 });
 
@@ -506,7 +508,7 @@ test('a dated proof code gets its own token in seconds: verified, and checkable 
   const t0 = Date.now();
   const dated = await call('PUT', '/api/records/dating', holder, [{ id, recordFingerprint: fp }]);
   assert.deepEqual(dated.json, { ok: true, dated: [id] });
-  const got = await stampedSoon(fp);
+  const got = await stampedSoon(fp, holder);
   assert.equal(got.failed, undefined, JSON.stringify(got.failed?.json));
   const j = got.json;
   assert.equal(j.status, 'stamped');
@@ -518,7 +520,10 @@ test('a dated proof code gets its own token in seconds: verified, and checkable 
   const v = await verifyTimestampToken(tok.token, Buffer.from(fp, 'hex'));
   assert.equal(v.ok, true, JSON.stringify(v.checks));
   // The DER file, as openssl reads it, against the proof code's raw bytes.
-  const der = Buffer.from(await (await fetch(`${base}/proof/${fp}/instant.tst`)).arrayBuffer());
+  // A stranger, holding only the proof code: told there is none, until the holder shows when it was sealed.
+  assert.deepEqual((await call('GET', `/proof/${fp}/instant`)).json, { status: 'none' });
+  assert.equal((await call('GET', `/proof/${fp}/instant.tst`)).status, 404);
+  const der = Buffer.from(await (await fetch(`${base}/proof/${fp}/instant.tst`, { headers: { 'x-holder-key': holder } })).arrayBuffer());
   writeFileSync(join(dir, 'pc.bin'), Buffer.from(fp, 'hex'));
   writeFileSync(join(dir, 'instant.tst'), der);
   const ok = ssl('ts', '-verify', '-data', 'pc.bin', '-in', 'instant.tst', '-token_in', '-CAfile', 'ca.pem', '-untrusted', 'tsa.pem').toString();
@@ -532,7 +537,7 @@ test('a saved record with a new proof code is stamped; saving it again with the 
   const fp = hex();
   const saved = await call('PUT', '/api/records', holder, [{ id, recordFingerprint: fp, nonce: hex(), strainName: 'S' }]);
   assert.equal(saved.json.ok, true, JSON.stringify(saved.json));
-  assert.equal((await stampedSoon(fp)).status, 200);
+  assert.equal((await stampedSoon(fp, holder)).status, 200);
   const before = tsa.asked;
   const again = await call('PUT', '/api/records', holder, [{ id, recordFingerprint: fp, nonce: hex(), strainName: 'S', rev: 1 }]);
   assert.equal(again.json.ok, true, JSON.stringify(again.json));
@@ -546,11 +551,11 @@ test('deleting the record deletes its timestamps, in the same request', async ()
   const id = recordId();
   const fp = hex();
   await call('PUT', '/api/records/dating', holder, [{ id, recordFingerprint: fp }]);
-  assert.equal((await stampedSoon(fp)).status, 200);
+  assert.equal((await stampedSoon(fp, holder)).status, 200);
   const gone = await call('DELETE', '/api/records', holder, { ids: [id] });
   assert.deepEqual(gone.json.removed, [id], JSON.stringify(gone.json));
-  assert.equal((await call('GET', `/proof/${fp}/instant`)).status, 404);
-  assert.equal((await call('GET', `/proof/${fp}/instant.tst`)).status, 404);
+  assert.equal((await call('GET', `/proof/${fp}/instant`, holder)).status, 404);
+  assert.equal((await call('GET', `/proof/${fp}/instant.tst`, holder)).status, 404);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM record_timestamps WHERE commitment = ?').get(fp).n, 0);
 });
 
@@ -565,7 +570,7 @@ test('a TSA that hangs or refuses never holds up or fails taking a proof code', 
   assert.deepEqual(r.json.dated, rows.map((x) => x.id));
   assert.ok(took < 2_000, `answered in ${Math.round(took)} ms`);
   await waitFor('the TSA asked', () => tsa.asked > 0 && tsa.hanging.length > 0);
-  assert.equal((await call('GET', `/proof/${rows[0].recordFingerprint}/instant`)).status, 202, 'queued, still asking');
+  assert.equal((await call('GET', `/proof/${rows[0].recordFingerprint}/instant`, holder)).status, 202, 'queued, still asking');
   // The proof code is in the next batch whatever the TSA does.
   const pending = db.prepare(`SELECT COUNT(*) AS n FROM records WHERE holder_key IS NOT NULL AND json_extract(body, '$.recordFingerprint') = ?`).get(rows[0].recordFingerprint);
   assert.equal(pending.n, 1);

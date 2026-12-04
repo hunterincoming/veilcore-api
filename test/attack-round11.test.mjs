@@ -89,6 +89,7 @@ test('backdate is refused: new content under an old id gets a new registryFirstS
   const placeholder = await makeRecord('VEIL-BACKDT', { strainName: 'Placeholder' });
   assert.equal((await call('PUT', '/api/records', { holder, body: [placeholder] })).json.count, 1);
   const firstSeen = (await call('GET', '/records/VEIL-BACKDT')).json.registryFirstSeen;
+  const firstSeenExact = (await call('GET', '/api/export', { holder })).json.records.find((r) => r.id === 'VEIL-BACKDT').registryFirstSeen;
 
   // Legitimate re-save of the same content with uncommitted changes (the app re-sends the
   // whole set on every change): the date stands.
@@ -108,8 +109,13 @@ test('backdate is refused: new content under an old id gets a new registryFirstS
   const v = (await call('GET', '/verify/VEIL-BACKDT?show=own,sealed,name')).json;
   assert.equal(v.cultivar, 'Prize Cultivar');
   assert.equal(v.recordFingerprint, real.recordFingerprint);
-  assert.notEqual(v.registryFirstSeen, firstSeen, 'first-seen date no longer belongs to the placeholder');
-  assert.ok(Date.parse(v.registryFirstSeen) >= swapAt, 'the date covers only the content now stored');
+  // The check page has it to the minute (the holder shows when it was sealed); the exact time
+  // is in the holder's own export.
+  assert.equal(v.registryFirstSeenPrecision, 'minute');
+  assert.ok(Date.parse(v.registryFirstSeen) >= Math.floor(swapAt / 60_000) * 60_000, 'the date covers only the content now stored');
+  const exact = (await call('GET', '/api/export', { holder })).json.records.find((r) => r.id === 'VEIL-BACKDT').registryFirstSeen;
+  assert.notEqual(exact, firstSeenExact, 'first-seen date no longer belongs to the placeholder');
+  assert.ok(Date.parse(exact) >= swapAt, 'the exact date covers only the content now stored');
   assert.equal(v.loggedAtClaimedByHolder, '2024-01-01T00:00:00Z', 'the holder\'s own date is still reported as theirs');
 });
 

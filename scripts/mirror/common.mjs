@@ -122,8 +122,12 @@ export const batchRecord = (row) => {
   if (typeof batchId !== 'string' || !BATCH_ID.test(batchId)) throw new Error('a listed batch has no usable batch id');
   if (typeof row.root !== 'string' || !HEX64.test(row.root)) throw new Error(`${batchId}: root is not 64 lowercase hex characters`);
   const sealedAt = instant(row.sealed_at ?? row.sealedAt, `${batchId}: sealing time`);
+  // The registry stopped listing how many records a batch holds (3 Dec 2026, a holder's volume
+  // and timing): a copy made before keeps the count it had; a listing without one is fine.
   const recordCount = row.record_count ?? row.recordCount;
-  if (!Number.isSafeInteger(recordCount) || recordCount < 0) throw new Error(`${batchId}: record count is not a whole number`);
+  if (recordCount !== undefined && recordCount !== null && (!Number.isSafeInteger(recordCount) || recordCount < 0)) {
+    throw new Error(`${batchId}: record count is not a whole number`);
+  }
   const anchor = row.anchor === null || row.anchor === undefined ? null : anchorRecord(row.anchor, `${batchId}: anchor`);
   if (row.earlierAnchors !== undefined && !Array.isArray(row.earlierAnchors)) throw new Error(`${batchId}: earlierAnchors is not a list`);
   const earlierAnchors = (row.earlierAnchors ?? []).map((e, i) => anchorRecord(e, `${batchId}: earlier anchor ${i + 1}`, { earlier: true }));
@@ -138,7 +142,7 @@ export const batchRecord = (row) => {
     batchId,
     root: row.root,
     sealedAt,
-    recordCount,
+    ...(Number.isSafeInteger(recordCount) ? { recordCount } : {}),
     anchor,
     ...(earlierAnchors.length ? { earlierAnchors } : {}),
     opentimestamps: {
@@ -165,7 +169,7 @@ const isSameTx = (listed, a) => listed.network === a.network && listed.txHash ==
  * Both sides go through batchRecord first, so a copy written by an earlier version of this
  * script compares field by field, not byte by byte.
  *
- *   never changes          batchId, root, sealedAt, recordCount
+ *   never changes          batchId, root, sealedAt (and recordCount, while it is listed)
  *   anchor                 ANCHOR_FIELDS only. None -> one is an update; a test-network
  *                          anchor followed by a mainnet one is an update only when the new
  *                          listing keeps the old one in earlierAnchors (the registry's own
@@ -178,8 +182,13 @@ export const compareRecords = (oldRaw, nowRaw) => {
   const now = batchRecord(nowRaw);
   const conflicts = [];
   const updates = [];
-  for (const k of ['batchId', 'root', 'sealedAt', 'recordCount']) {
+  for (const k of ['batchId', 'root', 'sealedAt']) {
     if (old[k] !== now[k]) conflicts.push(`${k} changed from ${old[k]} to ${now[k]}`);
+  }
+  // A count is no longer listed (batchRecord): one that is still listed may not change, and one
+  // that stops being listed is not a change to the batch.
+  if (old.recordCount !== undefined && now.recordCount !== undefined && old.recordCount !== now.recordCount) {
+    conflicts.push(`recordCount changed from ${old.recordCount} to ${now.recordCount}`);
   }
   if (old.anchor === null && now.anchor !== null) updates.push(`anchored on ${now.anchor.network}`);
   else if (old.anchor !== null && now.anchor === null) conflicts.push(`the anchor (transaction ${old.anchor.txHash}) was removed`);

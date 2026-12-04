@@ -55,15 +55,19 @@ test('R1 a content swap on a record with no commitment restarts the registry dat
   const holder = key();
   const put1 = await call('PUT', '/api/records', { holder, body: [{ id: 'VEIL-PRECAN', strainName: 'Placeholder' }] });
   assert.equal(put1.json.count, 1);
-  const first = (await call('GET', '/verify/VEIL-PRECAN')).json;
+  const firstExact = (await call('GET', '/api/export', { holder })).json.records?.find((r) => r.id === 'VEIL-PRECAN')?.registryFirstSeen;
   await sleep(60);
   const swapAt = Date.now();
   await call('PUT', '/api/records', {
     holder, body: [{ id: 'VEIL-PRECAN', strainName: 'Prize Cultivar', bredBy: 'Someone Famous', loggedAt: '2021-01-01' }],
   });
+  // A check page has it to the day now (Argentina red team S1): the holder's export has the time.
   const v = (await call('GET', '/verify/VEIL-PRECAN')).json;
-  assert.notEqual(v.registryFirstSeen, first.registryFirstSeen);
-  assert.ok(Date.parse(v.registryFirstSeen) >= swapAt - 5, 'the date is when this content arrived');
+  assert.equal(v.registryFirstSeenPrecision, 'day');
+  const exact = (await call('GET', '/api/export', { holder })).json.records.find((r) => r.id === 'VEIL-PRECAN');
+  assert.ok(exact, 'the record is in the holder’s export');
+  assert.notEqual(exact.registryFirstSeen, firstExact);
+  assert.ok(Date.parse(exact.registryFirstSeen) >= swapAt - 5, 'the date is when this content arrived');
 });
 
 test('R2 a holder past 500 records still saves, and re-sent records are not counted twice', async () => {

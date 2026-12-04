@@ -965,6 +965,11 @@ record's name; an animal's name) only under the `name` grant, or for a row saved
 round 5 that still carries its name in the clear: the holder's check link carries the name
 after the #, which never reaches this registry.
 
+- `registryFirstSeen` is **to the day** (UTC midnight), with `registryFirstSeenPrecision:
+  "day"`, unless the holder grants `sealed-at`: then to the minute, with
+  `registryFirstSeenPrecision: "minute"` (3 Dec 2026). The exact time let anyone holding a
+  record's id find the record's key stamp on chain by its time. The holder's own export and
+  evidence bundle keep the exact time.
 - `disclosed` is **always present**: the granted keys in this response, in the **older**
   names (`own`, `dna`, `lineage`, `sealed`, `parents`, `method`), which is what the verify
   page reads. A granted field is present if and only if its key is listed. An absent field
@@ -1020,6 +1025,30 @@ page knows it is an animal. Vectors:
 
 A lab code for an animal record gives the lab, in the sealed offer, the animal's individual
 ID and scheme, species, breed and sex; never its herd, pedigree or notes.
+
+## Changing keys: handing over to new keys (3 Dec 2026)
+
+A holder key and a vault key used to be for life: someone who once had them (a coordinator who
+left, a lost backup file) could read and delete the holder's records for good. A holder can now
+move everything to a new holder key and a new vault key (`holder-move.js`; the site's
+`docs/change-keys.md`). Both requests carry the **old** key in `x-holder-key`:
+
+- `PUT /api/holder/move` `{ "to": "<new holder key>", "kind": "records" | "licenses", "rows":
+  [{ "id", "sealed" }] }`: stages each sealed row's box sealed again with the new vault key (the
+  same size as the box it replaces). Nothing held changes yet, so a phone that loses signal
+  loses nothing. At most 500 rows a request. 200 `{ staged, rejected, waiting }`.
+- `POST /api/holder/move` `{ "to" }`: in one transaction, swaps in every staged box and moves
+  every row of every table from the old key to the new one. From then on the old key gets
+  `410 { code: "key-changed" }` on every route. Asked again after it went through: 200
+  `{ moved: true, already: true }`. 409 `not-staged` (with `waiting`) while a sealed row has no
+  box staged against what is held now (one changed since it was staged counts),
+  `target-not-empty` or `key-retired` for a new key that holds records or was retired before,
+  `moved-elsewhere` when the old key already went to another key.
+
+The new key must hold nothing. A retired key is never accepted again, as an old or a new key.
+What this can't do: take back anything someone copied while they had the old keys, or the
+sealed rows in this registry's own backups until they expire. A record's on-chain secrets are
+the holder's to move on chain; this registry never has them.
 
 ## Reading a holder's records and licences (8 Oct 2026)
 
@@ -1645,7 +1674,7 @@ Each message's fingerprint (SHA-256 of `iv.ct`) joins the next batch, so the hou
 dates it on Midnight and `GET /proof/:fingerprint` proves when it was received. Limits:
 2,000 messages a deal, 50 new deals and 500 messages a day per client (an
 IPv6 client by its /48). A channel nobody wrote to within a week is deleted; messages are kept
-for as long as the deal lasts. A batch's `recordCount` counts the deal messages in it too. There is no total cap, which an attacker
+for as long as the deal lasts. A batch's record count (no longer public) counts the deal messages in it too. There is no total cap, which an attacker
 could fill to stop every honest license: watch the database's size instead.
 
 ## License notices
@@ -2013,7 +2042,9 @@ before. A proof code whose record was deleted before its turn is dropped. When a
 deleted, or its proof code changes, its timestamp rows are deleted in the same transaction, and
 nothing is served for a proof code no record carries. Public:
 
-- `GET /proof/:commitment/instant`: 200 `{ status: "stamped", tokens: [{ kind: "rfc3161", token, tsa, genTime, qualified?, signer? }], stillAsking?, note }`, 202 `{ status: "queued" }`, or 404 `{ status: "none" }` (none of its own, never taken, or no record carries it now: one answer for all three).
+- `GET /proof/:commitment/instant` (since 3 Dec 2026 only for the holder of a record with
+  this proof code, with `x-holder-key`, or for anyone when that record's holder grants
+  `sealed-at`; anyone else gets the 404 below): 200 `{ status: "stamped", tokens: [{ kind: "rfc3161", token, tsa, genTime, qualified?, signer? }], stillAsking?, note }`, 202 `{ status: "queued" }`, or 404 `{ status: "none" }` (none of its own, never taken, or no record carries it now: one answer for all three).
 - `GET /proof/:commitment/instant.tst?tsa=<address>`: one token as DER, for
   `openssl ts -verify -data <proof code as 32 raw bytes> -in instant.tst -token_in -CAfile <chain>`.
 
@@ -2088,6 +2119,11 @@ and what it does not cover.
 
 `GET /batches` takes `?limit=` (1-500) and `?before=<batchId>` for pages, newest first, and
 answers `next` (null on the last page). Without them it answers every batch, as before.
+Since 3 Dec 2026 it no longer lists how many records each batch holds (`record_count`): while
+few people use VeilCore, one batch is about one person's session, so the count showed how much
+someone recorded and when. Checking a record needs only its proof, the batch root and the
+anchor. A mirror copy made before keeps the counts it has; a listing without one is not a
+conflict.
 
 What it is not: it is only as independent as whoever runs it. Our own copy (a public
 repository updated by a scheduled GitHub workflow, `scripts/mirror/archive-workflow.yml`)

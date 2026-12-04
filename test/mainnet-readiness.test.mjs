@@ -157,7 +157,9 @@ test('rows stored by the 0.13 registry (written before this upgrade, never re-sa
   insert.run(old.id, H('old-holder'), JSON.stringify(old), 1759000000000, 1759000000000);
   const v = (await call('GET', `/verify/${old.id}`)).json;
   assert.equal(v.recordFingerprint, old.recordFingerprint);
-  assert.equal(v.registryFirstSeen, new Date(1759000000000).toISOString());
+  // To the day on a check page (Argentina red team S1): the holder's own export keeps the time.
+  assert.equal(v.registryFirstSeen, new Date(Math.floor(1759000000000 / 86_400_000) * 86_400_000).toISOString());
+  assert.equal(v.registryFirstSeenPrecision, 'day');
   const s = await call('POST', '/batches/seal', { headers: OP });
   assert.equal(s.status, 200);
   assert.equal(await verifyInclusion((await call('GET', `/proof/${old.recordFingerprint}`)).json), true);
