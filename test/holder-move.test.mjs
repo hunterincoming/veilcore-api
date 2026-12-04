@@ -304,11 +304,18 @@ test('B1: staging for one new key never touches another’s: a leaver can’t wi
   assert.equal(moved.json.records, 2);
 });
 
-test('B1: a hijacked change is reversed by the operator, held for the rightful new key, and logged', async () => {
+/** Ask for a reversal, let the hour pass (the clock in the table), and confirm it. */
+const reverseNow = async (body) => {
+  const asked = await call('POST', '/admin/holder/move/reverse', undefined, body, asOperator);
+  if (asked.status !== 200) return asked;
+  db.prepare('UPDATE holder_move_reversals SET requested_at = requested_at - ? WHERE id = ?').run(2 * 3600_000, asked.json.id);
+  return call('POST', `/admin/holder/move/reverse/${asked.json.id}/confirm`, undefined, {}, asOperator);
+};
+
+test('B1: a hijacked change is reversed in two steps, held for the rightful new key, and logged', async () => {
   const { holder: old, vault: oldVault, records } = await holderWith(2, 'MOVE-G');
   const association = key();
   await stageAll(old, oldVault, association, randomBytes(32));
-  // The leaver gets there first, then adds a record of their own.
   const leaver = key();
   const leaverVault = randomBytes(32);
   await stageAll(old, oldVault, leaver, leaverVault);
@@ -316,65 +323,88 @@ test('B1: a hijacked change is reversed by the operator, held for the rightful n
   assert.equal((await call('POST', '/api/holder/move', old, { to: association })).json.code, 'moved-elsewhere');
   const theirs = await makeRecord('MOVE-G-LEAVER');
   assert.equal((await call('PUT', '/api/records', leaver, [sealForTest(theirs, leaverVault)])).json.count, 1);
-  // They can't hop the records on to another key straight away.
   await stageAll(leaver, leaverVault, key(), randomBytes(32)).catch(() => undefined);
   const hop = await call('POST', '/api/holder/move', leaver, { to: key() });
   assert.equal(hop.status, 429, JSON.stringify(hop.json));
   assert.equal(hop.json.code, 'move-too-soon');
+  assert.match(hop.json.until, /^\d{4}-/);
 
   const from = storedHolderKey(old);
   const allowTo = storedHolderKey(association);
-  // Operator only.
-  assert.equal((await call('POST', '/admin/holder/move/reverse', undefined, { from, allowTo })).status, 401);
-  // What the operator looks at first: the association's change was staged before the move.
+  assert.equal((await call('POST', '/admin/holder/move/reverse', undefined, { from, allowTo, note: 'x' })).status, 401);
+  // allowTo and a note are required.
+  assert.equal((await call('POST', '/admin/holder/move/reverse', undefined, { from, note: 'x' }, asOperator)).status, 400);
+  assert.equal((await call('POST', '/admin/holder/move/reverse', undefined, { from, allowTo }, asOperator)).status, 400);
   const staged = await call('GET', `/admin/holder/move/staged?from=${encodeURIComponent(from)}`, undefined, undefined, asOperator);
-  assert.equal(staged.status, 200);
   assert.ok(staged.json.staged.some((x) => x.to === allowTo && x.rows === 3), JSON.stringify(staged.json));
-  // The leaver's own record wasn't part of the move: said, and only deleted when asked.
-  const extra = await call('POST', '/admin/holder/move/reverse', undefined, { from, allowTo }, asOperator);
-  assert.equal(extra.status, 409);
-  assert.equal(extra.json.code, 'extra-rows');
-  const back = await call('POST', '/admin/holder/move/reverse', undefined, { from, allowTo, dropExtra: true, note: 'test' }, asOperator);
+  // Asked for: nothing changes yet, /alerts says so, and it can't be confirmed before the hour.
+  const asked = await call('POST', '/admin/holder/move/reverse', undefined, { from, allowTo, note: 'signed request, confirmed by phone' }, asOperator);
+  assert.equal(asked.status, 200, JSON.stringify(asked.json));
+  assert.equal((await call('GET', '/api/records', leaver)).status, 200);
+  assert.ok((await call('GET', '/alerts')).json.problems.includes('key-reversal-pending'));
+  const early = await call('POST', `/admin/holder/move/reverse/${asked.json.id}/confirm`, undefined, {}, asOperator);
+  assert.equal(early.status, 425);
+  db.prepare('UPDATE holder_move_reversals SET requested_at = requested_at - ? WHERE id = ?').run(2 * 3600_000, asked.json.id);
+  const back = await call('POST', `/admin/holder/move/reverse/${asked.json.id}/confirm`, undefined, {}, asOperator);
   assert.equal(back.status, 200, JSON.stringify(back.json));
-  assert.equal(back.json.restored, 3);
-  assert.equal(back.json.dropped, 1);
+  assert.deepEqual(back.json.records, { atMove: 2, now: 2 });
+  assert.deepEqual(back.json.licences, { atMove: 1, now: 1 });
+  assert.ok(back.json.quarantinedRows >= 4, JSON.stringify(back.json));
+  // The leaver's own record is kept in quarantine, never deleted.
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM holder_move_quarantine WHERE tbl = 'records' AND json_extract(row_json, '$.id') = 'MOVE-G-LEAVER'").get().n, 1);
 
-  // Back under the old key, as they were: the old vault key opens them again.
-  const rows = (await call('GET', '/api/records', old)).json;
-  assert.deepEqual(rows.map((r) => r.id).sort(), records.map((r) => r.id).sort());
-  for (const r of rows) assert.equal(openForTest(r, oldVault).strainName, `Name ${r.id}`);
-  // The leaver's key opens nothing.
+  // The leaver's key opens nothing; the old key, during the hold, may only finish the change to allowTo.
   assert.equal((await call('GET', '/api/records', leaver)).json.code, 'key-changed');
-  // The old key may move only to the association's new key while held, and the staged change goes through.
-  await stageAll(old, oldVault, key(), randomBytes(32)).catch(() => undefined);
+  const read = await call('GET', '/api/records', old);
+  assert.equal(read.status, 423);
+  assert.equal(read.json.code, 'on-hold');
   const other = await call('POST', '/api/holder/move', old, { to: key() });
   assert.equal(other.status, 423);
-  assert.equal(other.json.code, 'on-hold');
   const done = await call('POST', '/api/holder/move', old, { to: association });
   assert.equal(done.status, 200, JSON.stringify(done.json));
   assert.equal(done.json.records, 2);
-  // Every step is in the log, by stored key only.
+  const rows = (await call('GET', '/api/records', association)).json;
+  assert.deepEqual(rows.map((r) => r.id).sort(), records.map((r) => r.id).sort());
+  // Every step is in the log, by stored key only, and the log can't be changed.
   const log = (await call('GET', '/admin/holder/move/log', undefined, undefined, asOperator)).json.entries;
   const mine = log.filter((e) => [from, storedHolderKey(leaver)].includes(e.from));
-  assert.deepEqual(mine.map((e) => e.action), ['move', 'reverse', 'move']);
+  assert.deepEqual(mine.map((e) => e.action), ['move', 'reverse', 'reverse-requested', 'move']);
   assert.ok(!JSON.stringify(log).includes(old) && !JSON.stringify(log).includes(association), 'no key in the log');
+  assert.throws(() => db.prepare('DELETE FROM holder_move_log').run(), /append-only/);
 });
 
-test('B1: a reversal is refused when the rows have moved on, and for a key that never moved', async () => {
-  const r = await call('POST', '/admin/holder/move/reverse', undefined, { from: storedHolderKey(key()) }, asOperator);
-  assert.equal(r.status, 404);
-  assert.equal((await call('POST', '/admin/holder/move/reverse', undefined, { from: 'nope' }, asOperator)).status, 400);
+test('B1: a reversal is refused when the rows have moved on, too late, or for a key that never moved; a hold can be repointed', async () => {
+  const note = 'test';
+  const nowhere = await call('POST', '/admin/holder/move/reverse', undefined, { from: storedHolderKey(key()), allowTo: storedHolderKey(key()), note }, asOperator);
+  assert.equal(nowhere.status, 404);
   const { holder: old, vault: oldVault } = await holderWith(1, 'MOVE-H');
   const a = key();
   const aVault = randomBytes(32);
   await stageAll(old, oldVault, a, aVault);
   assert.equal((await call('POST', '/api/holder/move', old, { to: a })).status, 200);
-  // A day later, the rows move on again.
   db.prepare('UPDATE holder_moves SET moved_at = moved_at - ? WHERE from_key = ?').run(25 * 3600_000, storedHolderKey(old));
   const b = key();
   await stageAll(a, aVault, b, randomBytes(32));
   assert.equal((await call('POST', '/api/holder/move', a, { to: b })).status, 200);
-  const r2 = await call('POST', '/admin/holder/move/reverse', undefined, { from: storedHolderKey(old) }, asOperator);
-  assert.equal(r2.status, 409);
+  const r2 = await call('POST', '/admin/holder/move/reverse', undefined, { from: storedHolderKey(old), allowTo: storedHolderKey(key()), note }, asOperator);
   assert.equal(r2.json.code, 'moved-again');
+  // Too old: more than 14 days after the move.
+  db.prepare('UPDATE holder_moves SET moved_at = moved_at - ? WHERE from_key = ?').run(15 * 86_400_000, storedHolderKey(a));
+  const r3 = await call('POST', '/admin/holder/move/reverse', undefined, { from: storedHolderKey(a), allowTo: storedHolderKey(key()), note }, asOperator);
+  assert.equal(r3.json.code, 'too-old');
+
+  // A hold repointed: audited, and only the new target may be moved to.
+  const { holder: o2, vault: v2 } = await holderWith(1, 'MOVE-I');
+  const leaver = key();
+  await stageAll(o2, v2, leaver, randomBytes(32));
+  assert.equal((await call('POST', '/api/holder/move', o2, { to: leaver })).status, 200);
+  const first = key();
+  assert.equal((await reverseNow({ from: storedHolderKey(o2), allowTo: storedHolderKey(first), note })).status, 200);
+  const second = key();
+  const re = await call('POST', '/admin/holder/move/hold', undefined, { from: storedHolderKey(o2), allowTo: storedHolderKey(second), note: 'the association lost the first new keys' }, asOperator);
+  assert.equal(re.status, 200, JSON.stringify(re.json));
+  assert.equal(re.json.hold.allowTo, storedHolderKey(second));
+  const log = (await call('GET', '/admin/holder/move/log', undefined, undefined, asOperator)).json.entries;
+  assert.equal(log[0].action, 'hold-repointed');
+  assert.equal((await call('PUT', '/api/holder/move', o2, { to: first, kind: 'records', rows: [] })).status, 423);
 });

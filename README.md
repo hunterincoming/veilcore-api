@@ -1051,9 +1051,16 @@ The new key must hold nothing. A retired key is never accepted again, as an old 
 Staging is kept per new key, so staging for one new key never disturbs another's. A key that
 received a move can't move on for 24 hours (`429 move-too-soon`).
 
-Whoever holds the old key can change keys, including someone who should have lost access. The
-registry operator can reverse such a change (`POST /admin/holder/move/reverse`, operator token;
-`GET /admin/holder/move/log` lists every move and reversal by stored key and time). The written
+Whoever holds the old key can change keys, including someone who should have lost access. Within
+14 days, the registry operator can reverse such a change.
+- Two steps at least an hour apart: `POST /admin/holder/move/reverse`, then
+  `.../reverse/:id/confirm`. `/alerts` says `key-reversal-pending` in between.
+- The rows go back exactly as they were at the move, from a snapshot. What the other key held
+  goes into quarantine.
+- The old key is then held: it's refused everywhere except to finish the change to the named new
+  key.
+- `GET /admin/holder/move/log` is an append-only log of every move and reversal, by stored key
+  and time. The written
 procedure, including how the rightful holder shows it is theirs, is
 [docs/reverse-a-key-change.md](docs/reverse-a-key-change.md).
 What this can't do: take back anything someone copied while they had the old keys, or the

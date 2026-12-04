@@ -7,10 +7,14 @@ vault key, and the association's own keys get `410 key-changed`. The site tells 
 to contact VeilCore, and shows two reference codes: the stored form (`h1:…`) of its old key and of
 the new key it was changing to. Neither code is a key, and neither can be used as one.
 
-**What the registry keeps for this** (`holder-move.js`): the boxes every move replaced
-(`holder_move_boxes`), every move and reversal with stored keys and times (`holder_move_log`), and
-staging kept per new key, so the association's own staged change is still there after the
-leaver's move.
+**What the registry keeps for this** (`holder-move.js`):
+- a snapshot of every row each move moved, in every table that names a holder (records with their
+  dates and fingerprints, licences, grants, notices, deliveries, deleted-record markers, the
+  first holder of each proof code), kept 14 days;
+- staging per new key, so the association's own staged change is still there after the leaver's
+  move;
+- an append-only log of every move, reversal request, reversal and hold change. It is part of
+  the database, so it is in every backup.
 
 ## 1. Establish who the rightful holder is
 
@@ -33,7 +37,9 @@ on evidence, and written down.
 4. If the other side contests it, don't reverse. Tell both sides that VeilCore can't decide
    between them, and keep the request and the evidence.
 
-## 2. Reverse
+## 2. Reverse (two steps, at least an hour apart)
+
+Possible only within **14 days** of the move.
 
 ```
 POST /admin/holder/move/reverse
@@ -41,27 +47,45 @@ POST /admin/holder/move/reverse
   "note": "<who asked, how it was confirmed, ticket reference>" }
 ```
 
-- The rows go back to the old key with the boxes they had before the move, so the association's
-  devices open them again with the old keys they still have.
-- The key the rows were moved to is retired, so the leaver's new key opens nothing.
-- For `holdHours` (72 by default, 720 at most), the old key can move **only** to `allowTo`. The
-  leaver also still holds the old key, so this is what stops them changing the locks again
-  first.
-- `409 extra-rows`: the leaver's key holds records the move didn't bring (made after the move).
-  Send `"dropExtra": true` to delete them. They are sealed with the leaver's vault key, and the
-  association could never open them.
-- `409 moved-again`: the rows moved on from the leaver's key. Reverse that later move first; the
-  log shows it. A key can't move on within 24 hours of receiving a move.
+`allowTo` and `note` are required. This only **asks**: nothing changes, and `/alerts` shows
+`key-reversal-pending` until it is confirmed or cancelled, so a reversal can't be done quietly
+with a leaked operator token. The answer gives an `id` and the earliest time to confirm.
 
-## 3. Tell the association
+At least an hour later (and within 72 hours), after checking once more:
 
-Tell them to open **Settings → Change the locks** on the device that began the change, and press
-**Carry on** within the hold. Their staged change for `allowTo` is still at the registry, so it
-usually goes through at once. Then check the log: a `move` from the old key to `allowTo`.
+```
+POST /admin/holder/move/reverse/<id>/confirm
+```
+
+Or drop it with `POST /admin/holder/move/reverse/<id>/cancel`.
+
+What confirming does:
+- Every row the leaver's key holds, in every table, goes into quarantine
+  (`holder_move_quarantine`). That includes records they changed or made after the move, and
+  the markers of records they deleted. Nothing is deleted outright.
+- The snapshot goes back as it was at the move: the same records, sealed with the old vault key,
+  with their original fingerprints and first-seen dates, licences, grants and notices. Records
+  the leaver deleted come back.
+- The answer gives the true counts: `restoredRows`; `notRestored` by table, for a row whose
+  place someone else has taken since; `quarantinedRows`; and records and licences at the move
+  and now. Check them.
+- The leaver's key is retired.
+- For `holdHours` (72 by default, 720 at most), the old key is refused everywhere (`423 on-hold`,
+  reads included), except to stage for and move to `allowTo`. The leaver still holds the old key,
+  and this is what stops them using it.
+- `409 moved-again`: the rows moved on from the leaver's key. Reverse that later move first. A
+  key can't move on within 24 hours of receiving a move.
+
+To point a hold at a different new key (the association lost the first one), or to change when
+it ends: `POST /admin/holder/move/hold { from, allowTo, holdHours?, note }`. It's logged.
 
 ## What reversing can't do
 
 - It can't take back what the leaver read or copied while they had access.
-- Records the leaver changed after the move come back as they were before it. Changes the
-  leaver made to grants or notices under their key move back with everything else.
+- What the leaver did that isn't held under a key is not undone. That covers messages sent on
+  deal channels, signatures made with a lab key, and things done on chain. Deliveries they sent
+  from their key go into quarantine with everything else; the recipient may already have
+  claimed them.
+- A row whose place was taken since (for example, someone else stored that record id after the
+  leaver deleted it) is not put back. It's counted under `notRestored`.
 - On-chain record secrets aren't touched by any of this.

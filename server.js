@@ -619,6 +619,12 @@ app.use((req, res, next) => {
       && !(req.method === 'POST' && req.path === HOLDER_MOVE_PATH)) {
     return res.status(410).json(holderMove.KEY_CHANGED);
   }
+  // Held after a reversal (holder-move.js): the old key, which someone else may also hold, may
+  // only finish the change of keys its rightful holder named. Nothing else, reads included.
+  if (given !== undefined && given.trim() !== '') {
+    const held = holderMove.holdRefusal(storedHolderKey(given.trim()), { method: req.method, path: req.path, body: req.body, movePath: HOLDER_MOVE_PATH });
+    if (held) return res.status(423).json(held);
+  }
   next();
 });
 
@@ -1363,13 +1369,32 @@ app.post(HOLDER_MOVE_PATH, (req, res) => {
 });
 /**
  * Registry operator only: undo a change of keys made by someone who shouldn't have (a holder key
- * that leaked). The written procedure, including how the rightful holder shows it is theirs, is
- * docs/reverse-a-key-change.md. Body { from, allowTo?, holdHours?, dropExtra?, note? }: `from` and
- * `allowTo` are stored keys (h1:…), never keys. Every reversal is in the log below.
+ * that leaked). Two steps, the written procedure in docs/reverse-a-key-change.md:
+ *   POST /admin/holder/move/reverse              { from, allowTo, holdHours?, note } asks for it
+ *        (within 14 days of the move; nothing changes yet; /alerts says one is waiting);
+ *   POST /admin/holder/move/reverse/:id/confirm  carries it out, no sooner than an hour later;
+ *   POST /admin/holder/move/reverse/:id/cancel   drops it.
+ *   POST /admin/holder/move/hold                 { from, allowTo, holdHours?, note } repoints an active hold.
+ * `from` and `allowTo` are stored keys (h1:…), never keys. Every step is in the log below.
  */
 app.post('/admin/holder/move/reverse', (req, res) => {
   if (!requireOperator(req, res)) return;
-  const { status, ...out } = holderMove.reverse(req.body ?? {});
+  const { status, ...out } = holderMove.requestReversal(req.body ?? {});
+  res.status(status ?? 200).json(out);
+});
+app.post('/admin/holder/move/reverse/:id/confirm', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.confirmReversal(req.params.id);
+  res.status(status ?? 200).json(out);
+});
+app.post('/admin/holder/move/reverse/:id/cancel', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.cancelReversal(req.params.id);
+  res.status(status ?? 200).json(out);
+});
+app.post('/admin/holder/move/hold', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.repointHold(req.body ?? {});
   res.status(status ?? 200).json(out);
 });
 /** Registry operator only: changes staged from one old key (?from=h1:…), by new key. */
@@ -3367,6 +3392,8 @@ app.post('/transfers/:id/receipt', (req, res) => {
   if (!holder) return res.status(401).json({ error: 'holder key required' });
   if (!header) adoptPlaintextKey(db, holder);
   if (holderMove.isRetired(storedHolderKey(holder))) return res.status(410).json(holderMove.KEY_CHANGED);
+  const heldBody = holderMove.holdRefusal(storedHolderKey(holder), { method: req.method, path: req.path, body: req.body, movePath: HOLDER_MOVE_PATH });
+  if (heldBody) return res.status(423).json(heldBody);
   const { code, ...out } = transfers.attachReceipt({ transferId: req.params.id, holderKey: holder, attestationId });
   res.status(out.error ? (code ?? 400) : 200).json(out);
 });
@@ -4438,6 +4465,8 @@ app.get('/.well-known/veilcore-registry', (_req, res) => {
  *                       Batches sealed while VEILCORE_OTS=off were never sent and don't count
  *   disk-low            the volume has less than a fifth free, or less than twice the
  *                       database (a backup needs room for two temporary copies)
+ *   key-reversal-pending  a reversal of a change of keys was asked for and waits to be
+ *                       confirmed (docs/reverse-a-key-change.md): check it was you
  */
 app.get('/alerts', (_req, res) => {
   const problems = [];
@@ -4452,6 +4481,9 @@ app.get('/alerts', (_req, res) => {
     if (b.large) problems.push('database-large');
   }
   if (tsaOn && batches?.tsaBehind()) problems.push('timestamps-behind');
+  // A reversal of a change of keys is waiting to be confirmed (holder-move.js): whoever watches
+  // this sees it during the hour before it can be carried out, so a leaked token can't do it quietly.
+  if (holderMove.pendingReversals() > 0) problems.push('key-reversal-pending');
   if (process.env.VEILCORE_OTS !== 'off' && batches?.otsBehind()) problems.push('ots-behind');
   if (DB_PATH !== ':memory:') {
     try {
