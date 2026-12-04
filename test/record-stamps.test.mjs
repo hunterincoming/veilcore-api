@@ -27,7 +27,7 @@ import { verifyTimestampToken } from 'veilcore-records';
 import { createRecordStamps, recordStampSettings } from '../lineage/record-stamps.mjs';
 import { tsaConfig } from '../lineage/tsa.mjs';
 import { createBatches } from '../lineage/batches.mjs';
-import { untilReady, waitFor, testBody } from './helpers.mjs';
+import { untilReady, waitFor, testBody, grantForTest } from './helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const Database = require('better-sqlite3');
@@ -487,7 +487,7 @@ const call = async (method, path, holder, body) => {
   return { status: res.status, json, headers: res.headers };
 };
 
-// A record's own timestamp is its holder's (Argentina red team S1, 3 Dec 2026): asked with the
+// A record's own timestamp is its holder's (security review S1, 3 Dec 2026): asked with the
 // holder's key here; a stranger is answered as for no timestamp (the test after these).
 const stampedSoon = (fp, holder) =>
   waitFor(`a timestamp for ${fp.slice(0, 8)}`, async () => {
@@ -538,6 +538,17 @@ test('a saved record with a new proof code is stamped; saving it again with the 
   const saved = await call('PUT', '/api/records', holder, [{ id, recordFingerprint: fp, nonce: hex(), strainName: 'S' }]);
   assert.equal(saved.json.ok, true, JSON.stringify(saved.json));
   assert.equal((await stampedSoon(fp, holder)).status, 200);
+  // The gate (security review S1): a token exists, and a stranger is told there is none, until
+  // the holder shows when the record was sealed; then anyone gets it.
+  assert.deepEqual((await call('GET', `/proof/${fp}/instant`)).json, { status: 'none' });
+  assert.equal((await call('GET', `/proof/${fp}/instant.tst`)).status, 404);
+  const grant = await call('PUT', `/api/records/${id}/disclosure`, holder,
+    grantForTest({ id, recordFingerprint: fp, loggedAt: 1764000000000 }, ['existence', 'sealed-at']));
+  assert.equal(grant.status, 200, JSON.stringify(grant.json));
+  const open = await call('GET', `/proof/${fp}/instant`);
+  assert.equal(open.status, 200, JSON.stringify(open.json));
+  assert.equal(open.json.status, 'stamped');
+  assert.equal((await call('GET', `/proof/${fp}/instant.tst`)).status, 200);
   const before = tsa.asked;
   const again = await call('PUT', '/api/records', holder, [{ id, recordFingerprint: fp, nonce: hex(), strainName: 'S', rev: 1 }]);
   assert.equal(again.json.ok, true, JSON.stringify(again.json));

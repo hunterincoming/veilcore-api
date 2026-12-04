@@ -952,8 +952,8 @@ const publicName = (r, granted, values) => {
 };
 
 /**
- * When this registry first saw the record, as a stranger with its id is told (Argentina red
- * team S1, 3 Dec 2026). It was the exact millisecond on every check page. A record's key is
+ * When this registry first saw the record, as a stranger with its id is told (security review
+ * S1, 3 Dec 2026). It was the exact millisecond on every check page. A record's key is
  * date stamped on chain seconds after it is sealed, and the stamp names the record's on-chain
  * identity, so the exact time let anyone holding a label or a check link find that stamp and
  * follow the identity's licences, parentage and proofs on the public ledger. The `sealed-at`
@@ -964,6 +964,10 @@ const publicName = (r, granted, values) => {
  * says which, so a page never prints a time it wasn't given. A day is what a check needs: the
  * proven date is the batch's anchor, and the registry's own date is only "first stored by".
  * The holder's own views (the export, the evidence bundle) keep the exact time.
+ *
+ * Not the whole answer: the record's batch is public by its proof code (/proof/:fp), with the
+ * batch's sealing time, and batches are sealed about hourly. So a stranger can still tell the
+ * hour a record was sealed; this takes away the second, not the hour.
  */
 const publicFirstSeen = (firstSeen, exact) => {
   if (!firstSeen) return { registryFirstSeen: null };
@@ -1330,7 +1334,7 @@ const holderList = (table) => {
 app.get('/api/records', holderList('records'));
 
 /**
- * Change keys / hand over (holder-move.js; Argentina red team B1). Under the OLD key
+ * Change keys / hand over (holder-move.js; security review B1). Under the OLD key
  * (x-holder-key), from the holder's browser:
  *   PUT  /api/holder/move  { to, kind: "records"|"licenses", rows: [{ id, sealed }] }
  *        stages each row's box sealed again with the new vault key; nothing held changes yet.
@@ -1356,6 +1360,28 @@ app.post(HOLDER_MOVE_PATH, (req, res) => {
   if (!from) return res.status(401).json({ error: 'holder key required' });
   const { status, ...out } = holderMove.commit(from, req.body);
   res.status(status ?? 200).json(out);
+});
+/**
+ * Registry operator only: undo a change of keys made by someone who shouldn't have (a holder key
+ * that leaked). The written procedure, including how the rightful holder shows it is theirs, is
+ * docs/reverse-a-key-change.md. Body { from, allowTo?, holdHours?, dropExtra?, note? }: `from` and
+ * `allowTo` are stored keys (h1:…), never keys. Every reversal is in the log below.
+ */
+app.post('/admin/holder/move/reverse', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.reverse(req.body ?? {});
+  res.status(status ?? 200).json(out);
+});
+/** Registry operator only: changes staged from one old key (?from=h1:…), by new key. */
+app.get('/admin/holder/move/staged', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.stagedFrom(req.query.from);
+  res.status(status ?? 200).json(out);
+});
+/** Registry operator only: the newest changes of keys and reversals (stored keys and times). */
+app.get('/admin/holder/move/log', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  res.json({ entries: holderMove.logEntries(req.query.limit) });
 });
 
 /**
@@ -3677,7 +3703,7 @@ app.get('/proof/:commitment', (req, res) => {
  *                                 same answer for each, so it says nothing about which
  */
 /**
- * Who may read a record's own timestamp (Argentina red team S1, 3 Dec 2026). Its time is to the
+ * Who may read a record's own timestamp (security review S1, 3 Dec 2026). Its time is to the
  * second, and a proof code is public on every check page, so served to anyone it gave back the
  * exact moment publicFirstSeen no longer gives (and with it the record's key stamp on chain).
  * Now: the holder of a record with this proof code (x-holder-key), or anyone when that record's

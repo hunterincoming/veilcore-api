@@ -969,7 +969,9 @@ after the #, which never reaches this registry.
   "day"`, unless the holder grants `sealed-at`: then to the minute, with
   `registryFirstSeenPrecision: "minute"` (3 Dec 2026). The exact time let anyone holding a
   record's id find the record's key stamp on chain by its time. The holder's own export and
-  evidence bundle keep the exact time.
+  evidence bundle keep the exact time. This narrows the time to the hour, not the day: the
+  record's batch (`/proof/:fingerprint`, public by the proof code) carries the batch's sealing
+  time, and batches are sealed about hourly.
 - `disclosed` is **always present**: the granted keys in this response, in the **older**
   names (`own`, `dna`, `lineage`, `sealed`, `parents`, `method`), which is what the verify
   page reads. A granted field is present if and only if its key is listed. An absent field
@@ -1046,6 +1048,14 @@ move everything to a new holder key and a new vault key (`holder-move.js`; the s
   `moved-elsewhere` when the old key already went to another key.
 
 The new key must hold nothing. A retired key is never accepted again, as an old or a new key.
+Staging is kept per new key, so staging for one new key never disturbs another's. A key that
+received a move can't move on for 24 hours (`429 move-too-soon`).
+
+Whoever holds the old key can change keys, including someone who should have lost access. The
+registry operator can reverse such a change (`POST /admin/holder/move/reverse`, operator token;
+`GET /admin/holder/move/log` lists every move and reversal by stored key and time). The written
+procedure, including how the rightful holder shows it is theirs, is
+[docs/reverse-a-key-change.md](docs/reverse-a-key-change.md).
 What this can't do: take back anything someone copied while they had the old keys, or the
 sealed rows in this registry's own backups until they expire. A record's on-chain secrets are
 the holder's to move on chain; this registry never has them.

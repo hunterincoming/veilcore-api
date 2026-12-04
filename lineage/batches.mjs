@@ -51,7 +51,7 @@ export const ANCHOR_CLOCK_SKEW_MS = 5 * 60_000;
 const PENDING_CHANGED = new Error('pending set changed');
 
 /**
- * What GET /batches lists for each batch. Not how many records it holds (Argentina red team S2,
+ * What GET /batches lists for each batch. Not how many records it holds (security review S2,
  * 3 Dec 2026): while few people use VeilCore, one batch is about one person's session, and its
  * count and time told anyone how much a holder recorded and when. Checking a record needs only
  * its proof, the batch root and the anchor; the root commits to every leaf, so a count added

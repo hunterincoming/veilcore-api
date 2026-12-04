@@ -1,4 +1,4 @@
-// Changing keys (holder-move.js; Argentina red team B1, 3 Dec 2026), and the two metadata
+// Changing keys (holder-move.js; security review B1, 3 Dec 2026), and the two metadata
 // fixes from the same review: the public first-seen time to the day (S1) and no record counts
 // in the public batch list (S2). No network.
 //
@@ -13,9 +13,12 @@ import { untilReady, sealForTest, openForTest, vaultKeyFor, kidOf, sealedAad, gr
 
 process.env.DB_PATH = ':memory:';
 process.env.VEILCORE_OTS = 'off';
+process.env.VEILCORE_OPERATOR_TOKEN = 'holder-move-test-operator-token-0123456789';
+const OP = 'holder-move-test-operator-token-0123456789';
 const require = createRequire(import.meta.url);
 const { app, db } = require('../server.js');
 const { storedHolderKey } = require('../holder-key.js');
+const asOperator = { 'x-operator-token': OP };
 const { MOVE_COLUMNS } = require('../holder-move.js');
 
 const key = () => randomBytes(32).toString('hex');
@@ -29,10 +32,10 @@ before(async () => {
 });
 after(() => server.close());
 
-const call = async (method, path, holder, body) => {
+const call = async (method, path, holder, body, extra = {}) => {
   const res = await fetch(`${base}${path}`, {
     method,
-    headers: { 'content-type': 'application/json', 'x-forwarded-for': `10.${randomBytes(3).join('.')}`, ...(holder ? { 'x-holder-key': holder } : {}) },
+    headers: { 'content-type': 'application/json', 'x-forwarded-for': `10.${randomBytes(3).join('.')}`, ...(holder ? { 'x-holder-key': holder } : {}), ...extra },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const text = await res.text();
@@ -256,20 +259,9 @@ test('S1: a check page gets the first-seen day, and the minute only when the hol
   assert.equal(exp.records.find((r) => r.id === rec.id).registryFirstSeen, new Date(stored).toISOString());
 });
 
-test('S1: a record’s own timestamp is for its holder, or public only when the holder shows when it was sealed', async () => {
-  const holder = key();
-  const rec = await makeRecord('INSTANT-1');
-  await call('PUT', '/api/records', holder, [sealForTest(rec, vaultKeyFor(holder))]);
-  const fp = rec.recordFingerprint;
-  // No TSA is set in tests, so the holder hears "none" too; what matters is that a stranger
-  // is told exactly what a proof code with no timestamp is told, whatever there is.
-  const stranger = await call('GET', `/proof/${fp}/instant`);
-  assert.equal(stranger.status, 404);
-  assert.deepEqual(stranger.json, { status: 'none' });
-  assert.equal((await call('GET', `/proof/${fp}/instant`, key())).status, 404, 'another holder is a stranger');
-  const tst = await call('GET', `/proof/${fp}/instant.tst`);
-  assert.equal(tst.status, 404);
-});
+// The gate on a record's own timestamp is tested in record-stamps.test.mjs, against a
+// timestamp service that answers: a stranger is told "none" while a token exists, and is given
+// it once the holder shows when it was sealed.
 
 test('S2: the public batch list says no record counts; the holder’s evidence leaves them out too', async () => {
   db.prepare('INSERT INTO batches (batch_id, root, sealed_at, record_count) VALUES (?, ?, ?, ?)')
@@ -283,4 +275,106 @@ test('S2: the public batch list says no record counts; the holder’s evidence l
       assert.equal(typeof b.root, 'string');
     }
   }
+});
+
+/** Stage every row of `old` for `to` (sealed again under `newVault`) and say what waits. */
+const stageAll = async (old, oldVault, to, newVault) => {
+  const rows = await restaged(old, oldVault, newVault);
+  let waiting;
+  for (const kind of ['records', 'licenses']) {
+    const r = await call('PUT', '/api/holder/move', old, { to, kind, rows: rows[kind] });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    waiting = r.json.waiting;
+  }
+  return waiting;
+};
+
+test('B1: staging for one new key never touches another’s: a leaver can’t wipe a change under way', async () => {
+  const { holder: old, vault: oldVault } = await holderWith(2, 'MOVE-F');
+  const association = key();
+  const associationVault = randomBytes(32);
+  assert.equal(await stageAll(old, oldVault, association, associationVault), 0);
+  // The leaver, holding the same old key, stages one row for their own new key.
+  const leaver = key();
+  const one = (await restaged(old, oldVault, randomBytes(32))).records.slice(0, 1);
+  await call('PUT', '/api/holder/move', old, { to: leaver, kind: 'records', rows: one });
+  // The association's change is whole, and goes through.
+  const moved = await call('POST', '/api/holder/move', old, { to: association });
+  assert.equal(moved.status, 200, JSON.stringify(moved.json));
+  assert.equal(moved.json.records, 2);
+});
+
+test('B1: a hijacked change is reversed by the operator, held for the rightful new key, and logged', async () => {
+  const { holder: old, vault: oldVault, records } = await holderWith(2, 'MOVE-G');
+  const association = key();
+  await stageAll(old, oldVault, association, randomBytes(32));
+  // The leaver gets there first, then adds a record of their own.
+  const leaver = key();
+  const leaverVault = randomBytes(32);
+  await stageAll(old, oldVault, leaver, leaverVault);
+  assert.equal((await call('POST', '/api/holder/move', old, { to: leaver })).status, 200);
+  assert.equal((await call('POST', '/api/holder/move', old, { to: association })).json.code, 'moved-elsewhere');
+  const theirs = await makeRecord('MOVE-G-LEAVER');
+  assert.equal((await call('PUT', '/api/records', leaver, [sealForTest(theirs, leaverVault)])).json.count, 1);
+  // They can't hop the records on to another key straight away.
+  await stageAll(leaver, leaverVault, key(), randomBytes(32)).catch(() => undefined);
+  const hop = await call('POST', '/api/holder/move', leaver, { to: key() });
+  assert.equal(hop.status, 429, JSON.stringify(hop.json));
+  assert.equal(hop.json.code, 'move-too-soon');
+
+  const from = storedHolderKey(old);
+  const allowTo = storedHolderKey(association);
+  // Operator only.
+  assert.equal((await call('POST', '/admin/holder/move/reverse', undefined, { from, allowTo })).status, 401);
+  // What the operator looks at first: the association's change was staged before the move.
+  const staged = await call('GET', `/admin/holder/move/staged?from=${encodeURIComponent(from)}`, undefined, undefined, asOperator);
+  assert.equal(staged.status, 200);
+  assert.ok(staged.json.staged.some((x) => x.to === allowTo && x.rows === 3), JSON.stringify(staged.json));
+  // The leaver's own record wasn't part of the move: said, and only deleted when asked.
+  const extra = await call('POST', '/admin/holder/move/reverse', undefined, { from, allowTo }, asOperator);
+  assert.equal(extra.status, 409);
+  assert.equal(extra.json.code, 'extra-rows');
+  const back = await call('POST', '/admin/holder/move/reverse', undefined, { from, allowTo, dropExtra: true, note: 'test' }, asOperator);
+  assert.equal(back.status, 200, JSON.stringify(back.json));
+  assert.equal(back.json.restored, 3);
+  assert.equal(back.json.dropped, 1);
+
+  // Back under the old key, as they were: the old vault key opens them again.
+  const rows = (await call('GET', '/api/records', old)).json;
+  assert.deepEqual(rows.map((r) => r.id).sort(), records.map((r) => r.id).sort());
+  for (const r of rows) assert.equal(openForTest(r, oldVault).strainName, `Name ${r.id}`);
+  // The leaver's key opens nothing.
+  assert.equal((await call('GET', '/api/records', leaver)).json.code, 'key-changed');
+  // The old key may move only to the association's new key while held, and the staged change goes through.
+  await stageAll(old, oldVault, key(), randomBytes(32)).catch(() => undefined);
+  const other = await call('POST', '/api/holder/move', old, { to: key() });
+  assert.equal(other.status, 423);
+  assert.equal(other.json.code, 'on-hold');
+  const done = await call('POST', '/api/holder/move', old, { to: association });
+  assert.equal(done.status, 200, JSON.stringify(done.json));
+  assert.equal(done.json.records, 2);
+  // Every step is in the log, by stored key only.
+  const log = (await call('GET', '/admin/holder/move/log', undefined, undefined, asOperator)).json.entries;
+  const mine = log.filter((e) => [from, storedHolderKey(leaver)].includes(e.from));
+  assert.deepEqual(mine.map((e) => e.action), ['move', 'reverse', 'move']);
+  assert.ok(!JSON.stringify(log).includes(old) && !JSON.stringify(log).includes(association), 'no key in the log');
+});
+
+test('B1: a reversal is refused when the rows have moved on, and for a key that never moved', async () => {
+  const r = await call('POST', '/admin/holder/move/reverse', undefined, { from: storedHolderKey(key()) }, asOperator);
+  assert.equal(r.status, 404);
+  assert.equal((await call('POST', '/admin/holder/move/reverse', undefined, { from: 'nope' }, asOperator)).status, 400);
+  const { holder: old, vault: oldVault } = await holderWith(1, 'MOVE-H');
+  const a = key();
+  const aVault = randomBytes(32);
+  await stageAll(old, oldVault, a, aVault);
+  assert.equal((await call('POST', '/api/holder/move', old, { to: a })).status, 200);
+  // A day later, the rows move on again.
+  db.prepare('UPDATE holder_moves SET moved_at = moved_at - ? WHERE from_key = ?').run(25 * 3600_000, storedHolderKey(old));
+  const b = key();
+  await stageAll(a, aVault, b, randomBytes(32));
+  assert.equal((await call('POST', '/api/holder/move', a, { to: b })).status, 200);
+  const r2 = await call('POST', '/admin/holder/move/reverse', undefined, { from: storedHolderKey(old) }, asOperator);
+  assert.equal(r2.status, 409);
+  assert.equal(r2.json.code, 'moved-again');
 });
