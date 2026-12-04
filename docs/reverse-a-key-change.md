@@ -46,7 +46,7 @@ Possible only within **14 days** of the move.
 
 ```
 POST /admin/holder/move/reverse
-{ "from": "<old key, h1:…>", "allowTo": "<association's new key, h1:…>", "holdHours": 72,
+{ "from": "<old key, h1:…>", "allowTo": "<association's new key, h1:…>",
   "note": "<who asked, how it was confirmed, ticket reference>" }
 ```
 
@@ -55,7 +55,11 @@ how it was confirmed and a ticket reference, not phone numbers or other personal
 only **asks**: nothing changes, and `/alerts` shows `key-reversal-pending` until it is confirmed
 or cancelled, so a reversal can't be done quietly with a leaked operator token. The answer gives
 an `id` and the earliest time to confirm. Meanwhile the leaver's key can't move the records on
-(`423 on-hold`).
+(`423 on-hold`), and the move's snapshot is kept even if the 14 days run out while you wait.
+
+`allowTo` is the second code the association's app shows (its new key). The app shows it even
+when the leaver moved first and the association had never started: opening Change the locks
+then still makes the new key and saves its backup file, and shows both codes.
 
 At least an hour later (and within 72 hours), after checking once more:
 
@@ -70,8 +74,12 @@ What confirming does:
   (`holder_move_quarantine`). That includes records they changed or made after the move, and
   the markers of records they deleted. Nothing is deleted outright; the quarantine is deleted 30
   days after the reversal.
-- Except deliveries between the leaver's key and someone else, made after the move. They stay
-  where they are, for the other party: a delivery someone sent that the leaver took stays taken
+- Except what someone else did since the move. A delivery the association made before the move
+  that a buyer took afterwards stays taken, and an obligation a record's holder accepted
+  afterwards stays accepted: these rows are kept as the other party left them, back under the old
+  key, instead of being put back as they were (which would let a delivery be taken twice).
+  Deliveries between the leaver's key and someone else, made after the move, also stay where
+  they are, for the other party: a delivery someone sent that the leaver took stays taken
   (the material went to them, and the sender's record says so; reopening it would let it be
   taken twice), and one the leaver sent that someone took stays theirs. Counted as
   `keptForOthers`. A delivery the leaver offered that nobody took goes into quarantine, so it
@@ -83,18 +91,23 @@ What confirming does:
   place someone else has taken since; `quarantinedRows`; and records and licences at the move
   and now. Check them.
 - The leaver's key is retired.
-- For `holdHours` (72 by default, 720 at most), the old key is refused everywhere (`423 on-hold`)
-  except to read its records and licences, and to stage for and move to `allowTo`. The association's site needs the reads to seal everything again for its new key.
+- The old key is then **held**, with no end time: it is refused everywhere (`423 on-hold`)
+  except to read its records and licences, and to stage for and move to `allowTo`. The hold ends
+  when the association's move to `allowTo` goes through, or when you release it. It used to end
+  after a set time, and the leaver, who still has the old key, could then delete everything for
+  good. The association's site needs the reads to seal everything again for its new key.
   They show the leaver nothing new: the leaver has the old vault key, and nothing can be added
   under the old key during the hold. The move to `allowTo` goes through even if `allowTo` already
   holds records (a device that took the new backup may have saved some).
-- For a day after the hold ends, the old key can still move only to `allowTo` (`429
-  move-too-soon`), so the leaver can't take the records again the moment the hold ends.
+- For a day after you release a hold, the old key can still move only to `allowTo` (`429
+  move-too-soon`).
 - `409 moved-again`: the rows moved on from the leaver's key. Reverse that later move first. A
   key can't move on within 24 hours of receiving a move.
 
-To point a hold at a different new key (the association lost the first one), or to change when
-it ends: `POST /admin/holder/move/hold { from, allowTo, holdHours?, note }`. It's logged.
+To point a hold at a different new key (the association lost the first one):
+`POST /admin/holder/move/hold { from, allowTo, note }`. To end a hold (the association gave up, or
+another way was agreed): `POST /admin/holder/move/hold/release { from, note }`. Both are logged.
+`holdHours` is refused now: holds have no end time.
 
 ## What reversing can't do
 

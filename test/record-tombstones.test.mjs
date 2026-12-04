@@ -99,7 +99,7 @@ test('a record deleted before its batch is never batched, and its check link say
   assert.equal(v.json.deleted, true);
   assert.equal(v.json.deletedBy, 'record-holder');
   assert.equal(v.json.anchored, false);
-  assert.match(v.json.deletedAt, /^\d{4}-\d\d-\d\dT/);
+  assert.match(v.json.deletedOn, /^\d{4}-\d\d-\d\d$/);
 });
 
 test('a record deleted after its batch was anchored: the check link still names the anchor', async () => {
@@ -121,9 +121,9 @@ test('a record deleted after its batch was anchored: the check link still names 
   assert.equal(v.json.anchor.txHash, tx);
   assert.equal(v.json.anchorCheckedOnChain, false);
   assert.equal(v.json.anchoredRelativeToDeletion, 'before');
-  // The proof code, so a check page can tie its link to this record; the time to the minute.
+  // The proof code, so a check page can tie its link to this record; the day only (deletedOn).
   assert.equal(v.json.recordFingerprint, fp);
-  assert.match(v.json.deletedAt, /:00\.000Z$/);
+  assert.match(v.json.deletedOn, /^\d{4}-\d\d-\d\d$/);
 });
 
 test('a batch sealed before the deletion but anchored after it says so', async () => {

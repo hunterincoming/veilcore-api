@@ -1402,6 +1402,12 @@ app.post('/admin/holder/move/hold', (req, res) => {
   const { status, ...out } = holderMove.repointHold(req.body ?? {});
   res.status(status ?? 200).json(out);
 });
+/** Registry operator only: end a hold ({ from, note }). Holds have no end time of their own. */
+app.post('/admin/holder/move/hold/release', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.releaseHold(req.body ?? {});
+  res.status(status ?? 200).json(out);
+});
 /** Registry operator only: changes staged from one old key (?from=h1:…), by new key. */
 app.get('/admin/holder/move/staged', (req, res) => {
   if (!requireOperator(req, res)) return;
@@ -2895,6 +2901,10 @@ app.get('/verify/:id', (req, res) => {
     // to this record before it reports any date. The deletion is given to the day, like the
     // first-seen date (round 3 review): to the minute it told a stranger when the holder was
     // at work. Before or after the anchor and the batch is still worked out here, exactly.
+    // As `deletedOn` (YYYY-MM-DD), and no longer `deletedAt` (fourth review): a check page from
+    // before reads deletedAt as a minute and compares it with the block time a minute either
+    // side, so midnight would make a block earlier that same day read "dated after the
+    // deletion". Without deletedAt, such a page says neither before nor after, and shows no date.
     const anchoredAt = proof?.anchor ? Date.parse(proof.anchor.anchoredAt) : NaN;
     // anchoredAt is the operator's report and may be off by the anchor skew: inside that
     // window, before or after can't be told.
@@ -2904,8 +2914,7 @@ app.get('/verify/:id', (req, res) => {
       found: false,
       deleted: true,
       deletedBy: 'record-holder',
-      deletedAt: new Date(Math.floor(gone.deleted_at / DAY_MS) * DAY_MS).toISOString(),
-      deletedAtPrecision: 'day',
+      deletedOn: new Date(gone.deleted_at).toISOString().slice(0, 10),
       ...(gone.fingerprint ? { recordFingerprint: gone.fingerprint } : {}),
       anchored: Boolean(proof && proof.anchor),
       ...(proof && proof.anchor

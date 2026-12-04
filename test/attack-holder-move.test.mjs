@@ -225,7 +225,7 @@ test('ATTACK 5: a failed move then a retry to another new key goes through; a se
   assert.ok(Date.parse(again.json.until) > Date.now());
 });
 
-test('ATTACK 6: a hold that ends before the association finishes: the leaver can hijack again, and that can be reversed again', async () => {
+test('ATTACK 6: a hold the operator releases before the association finishes: the leaver can hijack again, and that can be reversed again', async () => {
   const { holder: old, vault: oldVault } = await holderWith(1, 'ATK6');
   const assoc = key(); await stageAll(old, oldVault, assoc, randomBytes(32));
   const leaver = key(); await stageAll(old, oldVault, leaver, randomBytes(32));
@@ -234,9 +234,9 @@ test('ATTACK 6: a hold that ends before the association finishes: the leaver can
   // Staging for another key during the hold: refused.
   const l2 = key();
   assert.equal((await call('PUT', '/api/holder/move', old, { to: l2, kind: 'records', rows: [] })).status, 423);
-  db.prepare('UPDATE holder_move_holds SET until = ? WHERE from_key = ?').run(Date.now() - 1, storedHolderKey(old));
+  assert.equal((await call('POST', '/admin/holder/move/hold/release', undefined, { from: storedHolderKey(old), note: 'ticket 2: the association gave up' }, asOperator)).status, 200);
   await stageAll(old, oldVault, l2, randomBytes(32));
-  // Straight after the hold: refused for a day (third review), so the leaver can't grab it at once.
+  // Straight after the release: refused for a day (third review), so the leaver can't grab it at once.
   assert.equal((await call('POST', '/api/holder/move', old, { to: l2 })).json.code, 'move-too-soon');
   // After that day it can happen, and it can be reversed again.
   const realNow = Date.now;

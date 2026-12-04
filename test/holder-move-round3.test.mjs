@@ -263,16 +263,17 @@ test('the move to the key a hold names goes through even if that key already hol
   await siteStages(K2, k2v, key(), randomBytes(32));
 });
 
-test('after a hold ends, the old key can move only to the key it named for a day', async () => {
+test('after the operator releases a hold, the old key can move only to the key it named for a day', async () => {
   const { holder: K, vault: kv } = await holderWith(1, 'R3-D');
   const R = key();
   const L = key();
   await siteStages(K, kv, L, randomBytes(32));
   assert.equal((await call('POST', '/api/holder/move', K, { to: L })).status, 200);
   assert.equal((await reverse({ from: storedHolderKey(K), allowTo: storedHolderKey(R) })).status, 200);
-  // The hold runs out before the association finishes.
-  const ended = Date.now() - 1;
-  db.prepare('UPDATE holder_move_holds SET until = ? WHERE from_key = ?').run(ended, storedHolderKey(K));
+  // The operator releases the hold before the association finishes (holds don't end by time).
+  const rel = (await call('POST', '/admin/holder/move/hold/release', undefined, { from: storedHolderKey(K), note: 'ticket 2: the association gave up' }, asOperator));
+  assert.equal(rel.status, 200, JSON.stringify(rel.json));
+  const ended = Date.parse(rel.json.onlyToUntil) - MOVE_COOLDOWN_MS;
   // The leaver, straight away: refused for a day, with the time.
   const L2 = key();
   assert.equal(await siteStages(K, kv, L2, randomBytes(32)), 0);
@@ -293,7 +294,7 @@ test('after a hold ends, the old key can move only to the key it named for a day
   await siteStages(K2, k2v, L3, randomBytes(32));
   assert.equal((await call('POST', '/api/holder/move', K2, { to: L3 })).status, 200);
   assert.equal((await reverse({ from: storedHolderKey(K2), allowTo: storedHolderKey(R2) })).status, 200);
-  db.prepare('UPDATE holder_move_holds SET until = ? WHERE from_key = ?').run(Date.now() - 1, storedHolderKey(K2));
+  assert.equal((await call('POST', '/admin/holder/move/hold/release', undefined, { from: storedHolderKey(K2), note: 'ticket 2: the association gave up' }, asOperator)).status, 200);
   await siteStages(K2, k2v, R2, r2v);
   assert.equal((await call('POST', '/api/holder/move', K2, { to: R2 })).status, 200);
 });
@@ -370,7 +371,7 @@ test('a deleted record’s check page gives the day it was deleted, not the minu
   const v = await call('GET', `/verify/${records[0].id}`);
   assert.equal(v.status, 404);
   assert.equal(v.json.deleted, true);
-  assert.equal(v.json.deletedAtPrecision, 'day');
-  const day = new Date(Math.floor(Date.now() / DAY) * DAY).toISOString();
-  assert.equal(v.json.deletedAt, day);
+  // The day, as deletedOn; no deletedAt at all, which an older check page would misread (fourth review).
+  assert.equal(v.json.deletedOn, new Date().toISOString().slice(0, 10));
+  assert.equal('deletedAt' in v.json, false);
 });

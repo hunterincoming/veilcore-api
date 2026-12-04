@@ -732,11 +732,13 @@ save whose correction link (`supersedes`, `supersededBy`) newly names a deleted 
 with `code: "links-deleted"` and `field`: the row itself is live. A proof code not yet in a
 batch is never batched: a row deleted or changed while a batch is being built is left out and
 the tree built again from the rest (`leftOutWhileSealing`). `GET /verify/:id` answers 404 with
-`{ found: false, deleted: true, deletedBy: "record-holder", deletedAt, deletedAtPrecision,
-recordFingerprint?, anchored, anchor?, anchoredRelativeToDeletion?, sealedRelativeToDeletion? }`:
-`deletedAt` is the UTC day (`deletedAtPrecision: "day"`, since 4 Dec 2026; it was to the minute,
-which told a stranger when the holder was at work); the proof code lets a check page tie its
-link to the record before reporting a date. The two comparisons below use the exact deletion
+`{ found: false, deleted: true, deletedBy: "record-holder", deletedOn, recordFingerprint?,
+anchored, anchor?, anchoredRelativeToDeletion?, sealedRelativeToDeletion? }`: `deletedOn` is the
+UTC day (`YYYY-MM-DD`, since 4 Dec 2026). It replaces `deletedAt`, which was to the minute and
+told a stranger when the holder was at work; it is left out rather than sent as midnight, because
+a check page from before compares it with a block time a minute either side and would call a block
+earlier that day "after the deletion". The proof code lets a check page tie its link to the record
+before reporting a date. The two comparisons below use the exact deletion
 time. `anchoredRelativeToDeletion` is `before` or `after` only outside the anchor skew plus a
 minute (otherwise `unknown`), since the anchor time is the operator's report;
 `sealedRelativeToDeletion` compares two times on this registry's own clock. `/health` lists
@@ -1068,14 +1070,18 @@ Whoever holds the old key can change keys, including someone who should have los
   key.
 - While a reversal waits, the key that received the move can't move on (`423 on-hold`).
 - The old key is held after a reversal: it may read its records and licences, and stage for and
-  move to the named new key, which may already hold rows; nothing else. For a day after the hold ends it can move only to that key (`429 move-too-soon`).
-- Deliveries between the other key and someone else stay with that other party; the rest goes
-  into quarantine.
+  move to the named new key, which may already hold rows; nothing else. A hold has no end time:
+  it ends with that move, or when the operator releases it (`POST /admin/holder/move/hold/release`).
+  For a day after a release, the old key can move only to that key (`429 move-too-soon`).
+- What someone else did since the move stays: a delivery the move brought that a buyer then took,
+  an obligation a record's holder then accepted, and deliveries between the other key and someone
+  else. The rest goes into quarantine.
 - `GET /admin/holder/move/log` is an append-only log of every move and reversal, by stored key
   and time.
 
 What is kept, and for how long: staged boxes 7 days; a move's snapshot (every row it moved,
-sealed rows still sealed, including a record deleted after the move) 14 days; quarantine 30 days
+sealed rows still sealed, including a record deleted after the move) 14 days, or longer while a
+reversal asked for in that time waits; quarantine 30 days
 after the reversal; the log for good. `sweep()` removes what is due, hourly. The written
 procedure, including how the rightful holder shows it is theirs, is
 [docs/reverse-a-key-change.md](docs/reverse-a-key-change.md).
