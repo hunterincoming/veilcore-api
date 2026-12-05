@@ -16,7 +16,7 @@
   "license": "Apache-2.0",
   "type": "commonjs",
   "dependencies": {
-    "@midnight-ntwrk/compact-runtime": "^0.16.0",
+    "@midnight-ntwrk/compact-runtime": "0.16.0",
     "age-encryption": "^0.3.1",
     "aws4fetch": "^1.0.20",
     "better-sqlite3": "^13.0.3",
