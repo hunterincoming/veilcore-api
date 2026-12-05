@@ -544,8 +544,11 @@ const overLimit = (req, kind) => {
   return n > LIMITS[kind];
 };
 const TOO_MANY = { error: 'too many requests; try again in a minute' };
+const { viaBody, markViaBody } = require('./via-body.js');
 const rateLimit = (req, res, next) => {
   const kind = isPaddleWebhook(req) ? 'webhook' : isRead(req) || isViaBodyCall(req) ? 'read' : 'write';
+  // /call's refusal is /call's answer: marked, so a client never re-sends it by address.
+  if (isViaBodyCall(req)) markViaBody(res);
   if (overLimit(req, kind)) return res.status(429).json(TOO_MANY);
   next();
 };
@@ -584,7 +587,6 @@ const countWriteBytes = (req, _res, buf) => {
  * check and routes as at its own address. A forwarded write is counted as a write, in requests
  * and in bytes.
  */
-const { viaBody } = require('./via-body.js');
 const VIA_BODY_LIMIT = 512 * 1024;
 app.use(
   viaBody({

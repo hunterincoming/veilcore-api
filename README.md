@@ -487,12 +487,14 @@ x-holder-key: ...                (as the route itself wants; headers pass throug
 
 It hands the request to the route `path` names, as if it had come in at that address: the same
 handler, holder-key check, rate limit and answer. A forwarded write counts as a write, in
-requests and in bytes. Every answer carries `X-VeilCore-Via-Body: 1` and `Cache-Control:
-no-store`. Only the routes in `via-body.js` (`VIA_BODY_ROUTES`) can be reached; anything else,
+requests and in bytes. Every answer from `/call` carries `X-VeilCore-Via-Body: 1` and
+`Cache-Control: no-store`, its own refusals too (a body it can't read, too large, over the rate
+limit): a client re-sends by address only when that mark is missing, which means no `/call`. Only the routes in `via-body.js` (`VIA_BODY_ROUTES`) can be reached; anything else,
 or a path with `..`, `//`, `\`, `#` or an encoded `/`, `\` or `.`, is a 400.
 
 **Not moved, and why.** `PUT /vault/:id` and `PUT /account-copy/:id` (bodies up to 3 MB with
-their own limit), `GET /embed/:id` (other sites frame it by address), `GET /attesters/:key` (a
+their own limit), `POST /transfers/:id/results` (a lab's report upload: raw bytes up to 16 MB,
+so its delivery ID stays in the address), `GET /embed/:id` (other sites frame it by address), `GET /attesters/:key` (a
 lab's public key, published to be looked up), operator-only routes, and routes with no
 identifier in the address.
 

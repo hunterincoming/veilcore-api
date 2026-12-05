@@ -63,6 +63,7 @@ const VIA_BODY_ROUTES = {
     r('/transfers/:x/results/:x'),
   ],
   POST: [
+    // Not POST /transfers/:id/results (a lab's report upload): its body can be larger than /call takes.
     r('/transfers/:x/(claim|receipt|custody)'),
     r('/prove-requests/:x/answers'),
     r('/license-invites/:x/(accept|nonce|reveal|issued|activated)'),
@@ -102,15 +103,26 @@ const viaBodyTarget = (input) => {
  * count the request as the read or write it is. Must run before the rate limit, the body
  * parsers and the routes, so they all see the forwarded request.
  */
+/**
+ * Mark an answer as /call's own, whatever it is: the route's, or /call's refusal (a body it
+ * can't read, too large, or over the rate limit). A client sends an identifier in an address
+ * only when /call is missing (an older registry's plain 404, with no mark); every answer
+ * /call gives carries the mark, so a refusal is never read as "not there".
+ */
+const markViaBody = (res) => {
+  res.set('X-VeilCore-Via-Body', '1');
+  res.set('Access-Control-Expose-Headers', 'X-VeilCore-Via-Body, X-VeilCore-Truncated, X-OpenTimestamps-Status');
+  // A forwarded answer is for this caller only: no cache keeps it.
+  res.set('Cache-Control', 'no-store');
+};
+
 const viaBody = ({ parse, onForward }) => (req, res, next) => {
   if (req.method !== 'POST' || req.path !== '/call') return next();
+  // Before the body is read: a body that can't be read, or is too large, is answered marked too.
+  markViaBody(res);
   parse(req, res, (err) => {
     if (err) return next(err);
     const t = viaBodyTarget(req.body);
-    res.set('X-VeilCore-Via-Body', '1');
-    res.set('Access-Control-Expose-Headers', 'X-VeilCore-Via-Body, X-VeilCore-Truncated, X-OpenTimestamps-Status');
-    // A forwarded answer is for this caller only: no cache keeps it.
-    res.set('Cache-Control', 'no-store');
     if (t.error) return res.status(400).json({ error: t.error });
     const refused = onForward(req, res, t.method);
     if (refused) return;
@@ -124,4 +136,4 @@ const viaBody = ({ parse, onForward }) => (req, res, next) => {
   });
 };
 
-module.exports = { viaBody, viaBodyTarget, VIA_BODY_ROUTES };
+module.exports = { viaBody, viaBodyTarget, markViaBody, VIA_BODY_ROUTES };

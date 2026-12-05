@@ -180,3 +180,45 @@ test('a forwarded write counts as a write: the write limit stops it', async () =
     assert.ok(refused >= 5, `expected the write limit (120 a minute) to refuse some; refused ${refused}`);
   });
 });
+
+// Review, 5 Dec 2026: every answer to /call is marked, its refusals too. The site re-sends a
+// request by address only when /call answers unmarked (an older registry's plain 404), so an
+// unmarked refusal would have put the identifier back in the logged address.
+test("/call's own refusals are marked: a body it can't read, a charset it won't take, too large", async () => {
+  const send = (raw, type = 'application/json') =>
+    fetch(`${base}/call`, { method: 'POST', headers: { 'content-type': type }, body: raw });
+  const cases = [
+    ['bad JSON', await send('{"method":"GET","path":"/proof/SECRET"')],
+    ['charset=utf-16', await send(JSON.stringify({ method: 'GET', path: '/proof/x' }), 'application/json; charset=utf-16')],
+    ['600 KB', await send(JSON.stringify({ method: 'GET', path: '/proof/SECRETBIG', pad: 'x'.repeat(600 * 1024) }))],
+    ['not a listed route', await send(JSON.stringify({ method: 'GET', path: '/admin/backup' }))],
+  ];
+  const statuses = {};
+  for (const [name, res] of cases) {
+    statuses[name] = res.status;
+    assert.ok(res.status >= 400, name);
+    assert.equal(res.headers.get('x-veilcore-via-body'), '1', name);
+    assert.match(res.headers.get('access-control-expose-headers') ?? '', /X-VeilCore-Via-Body/, name);
+    assert.equal(res.headers.get('cache-control'), 'no-store', name);
+  }
+  assert.equal(statuses['600 KB'], 413);
+  assert.equal(statuses['bad JSON'], 400);
+});
+
+test('a 429 from the rate limit, which runs before /call reads its body, is marked too', async () => {
+  await inOneMinute(async () => {
+    let last;
+    for (let i = 0; i < 620; i++) {
+      last = await fetch(`${base}/call`, {
+        method: 'POST',
+        headers: { 'content-type': 'text/plain' },
+        body: JSON.stringify({ method: 'GET', path: `/proof/${hex()}` }),
+      });
+      if (last.status === 429) break;
+      await last.arrayBuffer();
+    }
+    assert.equal(last.status, 429);
+    assert.equal(last.headers.get('x-veilcore-via-body'), '1');
+    assert.match(last.headers.get('access-control-expose-headers') ?? '', /X-VeilCore-Via-Body/);
+  });
+});
