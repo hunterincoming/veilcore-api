@@ -190,14 +190,22 @@ kept in `holder_move_unrestored`, the answer counts it under `notRestored`, and 
      for a copy kept before this rule, or one changed by hand.
    - `409 closed`: the copy was closed.
 4. Or close it: `POST /admin/holder/move/unrestored/:seq/close { note }`, when it can't or
-   shouldn't go back. It is logged; it leaves `/alerts`; its id is free again; the key it was kept
-   for can change keys again; and the copy is kept 30 more days, then the hourly sweep deletes it.
+   shouldn't go back. It is logged with the record's id (so is a put-back); it leaves `/alerts`,
+   which shows `key-copy-closed` as a warning (not red) for 24 hours, so a close made with a leaked
+   token doesn't go unseen; its id is free again, to anyone; the key it was kept for can change
+   keys again; and the copy is kept 30 more days, then the hourly sweep deletes it.
+
+**If a holder tells you its key is stolen while a copy is kept for that key, close the copy at
+once.** While it is open, that key can't change keys, and a copy kept for a live key (an undo's)
+leaves whoever stole the key able to act until the holder moves away. A hold can't be released
+while a copy is kept for its key either (`409 kept-copies`): put it back or close it first.
 
 What the association can do with a closed copy: VeilCore can't open it (it is sealed for the old
 vault key, which VeilCore never has). The association may still have the record on a device that
 had it, or in a backup file made before the change (a backup file holds the records as well as
-the keys). From there it can make the record again, as a new record. Tell it which record it was
-(the id) before you close the copy.
+the keys). From there it can make the record again, **as a new record with a new id**: once the
+copy is closed its old id is free, and anyone may already have taken it. Tell it which record it
+was (the id) before you close the copy. While a copy is open, its id stays reserved for it.
 
 ## What reversing can't do
 

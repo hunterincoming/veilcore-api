@@ -259,6 +259,10 @@ test('KH10-3: closing a kept copy: note and token required, logged, off /alerts,
   await closeAll();
   const { K, kv, A, rec, seq } = await unrestoredFor('K10-3');
   assert.ok((await alerts()).includes('key-restore-failed'));
+  // While it is open, the association can't finish (as first written, this test had it finish).
+  const early = await call('POST', '/api/holder/move', K, { to: A });
+  assert.equal(early.status, 423, JSON.stringify(early.json));
+  assert.equal(early.json.code, 'kept-copies');
   assert.equal(reservedRow('records', rec.id).until, Number.MAX_SAFE_INTEGER);
   assert.equal((await op(`/admin/holder/move/unrestored/${seq}/close`, {})).status, 400);
   assert.equal((await op('/admin/holder/move/unrestored/999999/close', { note: 'x' })).status, 404);
@@ -272,6 +276,7 @@ test('KH10-3: closing a kept copy: note and token required, logged, off /alerts,
   assert.equal(reservedRow('records', rec.id), undefined);
   const entry = (await call('GET', '/admin/holder/move/log', undefined, undefined, asOperator)).json.entries.find((e) => e.action === 'unrestored-closed');
   assert.ok(entry, 'logged');
+  assert.ok(JSON.stringify(entry).includes(rec.id), 'the close names the record id (eleventh review)');
   assert.equal((await listed()).find((u) => u.seq === seq).closedAt, new Date(t0).toISOString());
   await move(K, kv, A);
   // Kept 30 days after closing, then the sweep deletes it.

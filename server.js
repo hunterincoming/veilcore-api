@@ -4544,6 +4544,8 @@ app.get('/.well-known/veilcore-registry', (_req, res) => {
  *                       finish, or release it
  *   key-restore-failed  a reversal or an undo couldn't put a row back (its key was taken); the
  *                       copy is kept in holder_move_unrestored: put it back or close it
+ * And warnings, which don't turn it red (`warnings`, only when there are any):
+ *   key-copy-closed     a kept copy was closed in the last 24 hours: check it was you
  */
 app.get('/alerts', (_req, res) => {
   const problems = [];
@@ -4565,6 +4567,10 @@ app.get('/alerts', (_req, res) => {
   if (holderMove.oldHolds() > 0) problems.push('key-hold-old');
   // A row a reversal or an undo couldn't put back, kept aside (holder-move-restore.js).
   if (holderMove.unrestored() > 0) problems.push('key-restore-failed');
+  // A kept copy closed in the last day: not a problem, but worth a look (a leaked operator token
+  // could otherwise close one quietly).
+  const warnings = [];
+  if (holderMove.recentlyClosed() > 0) warnings.push('key-copy-closed');
   if (process.env.VEILCORE_OTS !== 'off' && batches?.otsBehind()) problems.push('ots-behind');
   if (DB_PATH !== ':memory:') {
     try {
@@ -4577,7 +4583,7 @@ app.get('/alerts', (_req, res) => {
       /* not every system reports it; nothing to say then */
     }
   }
-  res.status(problems.length ? 503 : 200).json({ ok: problems.length === 0, problems });
+  res.status(problems.length ? 503 : 200).json({ ok: problems.length === 0, problems, ...(warnings.length ? { warnings } : {}) });
 });
 
 app.get('/admin/backup', (req, res) => {

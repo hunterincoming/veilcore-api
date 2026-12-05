@@ -215,6 +215,8 @@ const keptSomewhere = (tbl, id) =>
 /** The open kept copy of an id (not closed): its number, or undefined. */
 const unrestoredSeq = (tbl, id) =>
   db.prepare("SELECT seq FROM holder_move_unrestored WHERE tbl = ? AND json_extract(row_json, '$.id') = ? AND closed_at IS NULL ORDER BY seq").get(tbl, id)?.seq;
+const closesLogged = () => db.prepare("SELECT COUNT(*) AS n FROM holder_move_log WHERE action = 'unrestored-closed'").get().n;
+const reservedOf = (tbl, id) => db.prepare('SELECT until FROM holder_move_reserved WHERE tbl = ? AND id = ?').get(tbl, id)?.until;
 /** Whether a copy of the id is kept aside at all, open or closed. */
 const keptAside = (tbl, id) =>
   !!db.prepare("SELECT 1 FROM holder_move_unrestored WHERE tbl = ? AND json_extract(row_json, '$.id') = ?").get(tbl, id);
@@ -585,6 +587,13 @@ const run = async (seed, steps, log = []) => {
       reached('undo');
       if (third.attest.size) reached('a claimant’s note through a restore');
       checkUnrestored(u.json);
+      // While a copy is kept for the key the undo gave everything back to (live, not held), that
+      // key can't change keys either.
+      if (u.json.notRestored) {
+        const w = await call('POST', '/api/holder/move', mistake.to, { to: key(rand) });
+        assert.equal(w.json.code, 'kept-copies', `a live key with a kept copy moved on: ${JSON.stringify(w.json)}`);
+        reached('a live key waits for its kept copy');
+      }
       // What the undo couldn't put back, the operator deals with now, most of the time.
       if (u.json.notRestored && rand() < 0.8) for (let i = 0; i < 3; i++) await actions.putBack();
       assoc.inControl = true;
@@ -744,9 +753,16 @@ const run = async (seed, steps, log = []) => {
         const how = rand();
         const stray = db.prepare('SELECT * FROM records WHERE id = ?').get(id);
         const closeIt = async (why) => {
+          const logged = closesLogged();
+          assert.equal((await call('POST', `/admin/holder/move/unrestored/${seq}/close`, undefined, { note: 'no token' })).status, 401);
           const c = await op(`/admin/holder/move/unrestored/${seq}/close`, { note: `property test: ${why}` });
           assert.equal(c.status, 200, JSON.stringify(c.json));
           assert.equal(unrestoredSeq('records', id), undefined);
+          // Logged once, with the id; its id free again; a second close changes nothing.
+          assert.equal(closesLogged(), logged + 1, 'a close is logged once');
+          assert.equal(reservedOf('records', id), undefined, 'a closed copy’s id is free again');
+          assert.equal((await op(`/admin/holder/move/unrestored/${seq}/close`, { note: 'again' })).json.already, true);
+          assert.equal(closesLogged(), logged + 1, 'a second close isn’t logged again');
           // A closed copy never goes back.
           const again = await op(`/admin/holder/move/unrestored/${seq}/put-back`, { note: 'property test' });
           assert.equal(again.json.code, 'closed', JSON.stringify(again.json));
@@ -774,7 +790,9 @@ const run = async (seed, steps, log = []) => {
           return;
         }
         db.prepare('DELETE FROM records WHERE id = ? AND holder_key = ?').run(id, z.stored);
-        // The place is free now, and the copy still kept: nobody else can take its id meanwhile (I8).
+        // The place is free now, and the copy still kept: nobody else can take its id meanwhile (I8),
+        // and its reservation has no end date while it is open.
+        assert.equal(reservedOf('records', id), Number.MAX_SAFE_INTEGER, 'an open copy’s id is reserved with no end date');
         if (!off.has('I8')) {
           const Y = key(rand);
           await saveAs(Y, vaultKeyFor(Y), await makeRecord(tag, rand, { id }));
@@ -793,6 +811,7 @@ const run = async (seed, steps, log = []) => {
         assert.equal(p.status, 200, `the kept copy of ${id} goes back once its id is free: ${JSON.stringify(p.json)}`);
         assert.equal(holderOf('records', id), forKey, 'a kept copy goes back under the key it was kept for');
         assert.equal(unrestoredSeq('records', id), undefined, 'a copy put back is no longer kept');
+        assert.equal(reservedOf('records', id), undefined, 'a copy put back no longer holds its id');
         unrestoredSeen--;
         intruded.delete(id);
         reached(z.undo ? 'put-back of an undo’s copy, under a live key' : 'put-back');
@@ -1048,6 +1067,7 @@ for (const seed of FAILED_ONCE) test(`property seed ${seed}`, () => runSeed(seed
 const REACH_PER_1000 = {
   'a claimant’s note through a restore': 5,
   'a kept copy’s id refused while its place is free': 9,
+  'a live key waits for its kept copy': 2,
   'claim': 43,
   'finish waits for a kept copy': 2,
   'grant': 196,

@@ -83,6 +83,8 @@ const REVERSAL_EXPIRY_MS = 72 * 3600_000;
 const QUARANTINE_TTL_MS = 30 * 86_400_000;
 /** A kept copy the operator closed is deleted this long after it was closed (sweep). */
 const CLOSED_COPY_TTL_MS = 30 * 86_400_000;
+/** A close shows on /alerts as a warning this long (not red: nothing is wrong, but look). */
+const CLOSED_WARN_MS = 24 * 3600_000;
 /** A kept copy's id is reserved this long while the copy is open: until it is put back or closed. */
 const WHILE_OPEN = Number.MAX_SAFE_INTEGER;
 /** A hold still open after this long shows on /alerts. */
@@ -281,8 +283,15 @@ const createHolderMove = (db) => {
   const unrestoredCount = db.prepare('SELECT COUNT(*) AS n FROM holder_move_unrestored WHERE closed_at IS NULL');
   const openKeptFor = db.prepare('SELECT COUNT(*) AS n FROM holder_move_unrestored WHERE for_key = ? AND closed_at IS NULL');
   const dropClosedCopies = db.prepare('DELETE FROM holder_move_unrestored WHERE closed_at IS NOT NULL AND closed_at < ?');
-  const reserveId = db.prepare('INSERT OR REPLACE INTO holder_move_reserved (tbl, id, until) VALUES (?,?,?)');
-  const unreserveId = db.prepare('DELETE FROM holder_move_reserved WHERE tbl = ? AND id = ?');
+  // A reservation is only ever lengthened, never shortened (eleventh review KH11-3: a later
+  // restore's 30 days replaced an open kept copy's reservation).
+  const reserveId = db.prepare(`INSERT INTO holder_move_reserved (tbl, id, until) VALUES (?,?,?)
+    ON CONFLICT(tbl, id) DO UPDATE SET until = MAX(until, excluded.until)`);
+  // Never while an open kept copy of that id still needs it (KH11-3: a restore that put the
+  // occupier's row back dropped it, and a stranger then took the id).
+  const unreserveStmt = db.prepare(`DELETE FROM holder_move_reserved WHERE tbl = ? AND id = ? AND NOT EXISTS (
+    SELECT 1 FROM holder_move_unrestored u WHERE u.tbl = ? AND json_extract(u.row_json, '$.id') = ? AND u.closed_at IS NULL)`);
+  const unreserveId = { run: (tbl, id) => unreserveStmt.run(tbl, id, tbl, id) };
   const reservedId = db.prepare('SELECT 1 FROM holder_move_reserved WHERE tbl = ? AND id = ? AND until > ?');
   const dropOldReserved = db.prepare('DELETE FROM holder_move_reserved WHERE until < ?');
   const reserving = (now) => ({
@@ -653,6 +662,10 @@ const createHolderMove = (db) => {
       if (typeof note !== 'string' || !note.trim() || note.length > 500) return { status: 400, error: 'note is required, at most 500 characters' };
       const h = activeHold(from, now);
       if (!h) return { status: 404, error: 'no hold on that key now' };
+      // Not while a copy is kept for that key: once released, whoever has the old key could act
+      // on it again, and the rightful holder couldn't move away (eleventh review KH11-1).
+      const kept = openKeptFor.get(from).n;
+      if (kept > 0) return { status: 409, error: `${kept} kept cop${kept === 1 ? 'y is' : 'ies are'} still open for that key: put them back or close them first`, code: 'kept-copies', kept };
       setHold.run(from, h.allow_to, now);
       log.run(now, 'hold-released', from, h.allow_to, JSON.stringify({ note: note.trim() }));
       return { released: true, onlyToUntil: new Date(now + MOVE_COOLDOWN_MS).toISOString() };
@@ -678,6 +691,13 @@ const createHolderMove = (db) => {
 
     /** Copies that couldn't go back and are kept aside (for /alerts): the operator must look. */
     unrestored: () => unrestoredCount.get().n,
+
+    /**
+     * Copies closed in the last 24 hours (for /alerts, as a warning): a close is quiet otherwise,
+     * so whoever watches sees one made with a leaked operator token (eleventh review).
+     */
+    recentlyClosed: (now = Date.now()) =>
+      db.prepare('SELECT COUNT(*) AS n FROM holder_move_unrestored WHERE closed_at IS NOT NULL AND closed_at > ?').get(now - CLOSED_WARN_MS).n,
 
     /** Whether a save of this id must be refused: a restore removed it and may put it back. */
     isReserved: (tbl, id, now = Date.now()) => typeof id === 'string' && !!reservedId.get(tbl, id, now),
@@ -705,7 +725,7 @@ const createHolderMove = (db) => {
         db.prepare('UPDATE holder_move_unrestored SET closed_at = ? WHERE seq = ?').run(now, u.seq);
         const row = fromJson(u.row_json);
         if (RESERVE_IDS_OF.includes(u.tbl) && typeof row?.id === 'string') unreserveId.run(u.tbl, row.id);
-        log.run(now, 'unrestored-closed', u.for_key, u.for_key, JSON.stringify({ seq: u.seq, table: u.tbl, note: note.trim() }));
+        log.run(now, 'unrestored-closed', u.for_key, u.for_key, JSON.stringify({ seq: u.seq, table: u.tbl, id: row?.id ?? null, note: note.trim() }));
         return { closed: true, deleteAfter: new Date(now + CLOSED_COPY_TTL_MS).toISOString() };
       }).immediate();
     },
@@ -739,7 +759,7 @@ const createHolderMove = (db) => {
         if (!res.ok) return { status: 409, error: `it still can’t go back: ${res.reason}`, code: res.code };
         db.prepare('DELETE FROM holder_move_unrestored WHERE seq = ?').run(u.seq);
         if (RESERVE_IDS_OF.includes(u.tbl) && row?.id) unreserveId.run(u.tbl, row.id);
-        log.run(now, 'unrestored-put-back', u.for_key, u.for_key, JSON.stringify({ seq: u.seq, table: u.tbl, note: note.trim() }));
+        log.run(now, 'unrestored-put-back', u.for_key, u.for_key, JSON.stringify({ seq: u.seq, table: u.tbl, id: row?.id ?? null, note: note.trim() }));
         return { putBack: true, table: u.tbl };
       }).immediate();
     },
