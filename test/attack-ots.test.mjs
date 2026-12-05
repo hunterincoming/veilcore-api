@@ -581,7 +581,7 @@ test('HELD: the export carries no holder key, no other holder\'s records, and an
   const served = (await call('GET', `/batches/${s.batchId}/root.bin.ots`)).buf;
   assert.equal(Buffer.from(batch.opentimestamps.ots, 'base64').toString('hex'), served.toString('hex'));
   assert.equal(batch.opentimestamps.status, 'pending');
-  assert.deepEqual(Object.keys(batch).sort(), ['anchor', 'batchId', 'opentimestamps', 'recordCount', 'rfc3161', 'root', 'sealedAt']);
+  assert.deepEqual(Object.keys(batch).sort(), ['anchor', 'batchId', 'opentimestamps', 'rfc3161', 'root', 'sealedAt']);
   assert.deepEqual(Object.keys(ex.json.proofs), [ra.recordFingerprint]);
 });
 

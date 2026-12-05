@@ -238,11 +238,12 @@ test('the command exits 2 and says so loudly when the registry rewrote history',
   const out = tmp('mirror-');
   const run = () => new Promise((res) => execFile(process.execPath, [WITNESS, 'mirror', out, '--registry', base], (err, stdout, stderr) => res({ code: err?.code ?? 0, stdout, stderr })));
   assert.equal((await run()).code, 0);
-  set(BTC.row.batch_id, 'record_count', 99);
+  // The record count is no longer listed (security review S2): the sealing time is still history.
+  set(BTC.row.batch_id, 'sealed_at', Date.parse('2026-01-02T00:00:00Z'));
   const r = await run();
   assert.equal(r.code, 2);
   assert.match(r.stderr, /THE REGISTRY CHANGED HISTORY/);
-  assert.match(r.stderr, /recordCount changed from 4 to 99/);
+  assert.match(r.stderr, /sealedAt changed from/);
 });
 
 // ---- the checker ----

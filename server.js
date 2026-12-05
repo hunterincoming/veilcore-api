@@ -137,6 +137,10 @@ for (const [table, col] of [['license_notices', 'line_sig'], ['license_answers',
 // lineage and transfer modules run the same idempotent step for the tables they create.
 const { storedHolderKey, migrateHolderKeys, adoptPlaintextKey, asStored: asStoredKey } = require('./holder-key.js');
 const { setupFingerprintHolders } = require('./fingerprint-holders.js');
+// Changing keys (holder-move.js): a holder's rows move to a new key in one step, and the old key
+// is refused from then on.
+const { createHolderMove } = require('./holder-move.js');
+const HOLDER_MOVE_PATH = '/api/holder/move';
 // Whatever is deleted or overwritten is zeroed in the file, not left in free space: a
 // holder key converted to its digest, a record a holder removed.
 db.pragma('secure_delete = ON');
@@ -146,11 +150,16 @@ migrateHolderKeys(db);
 // fingerprint-holders.js. Made, and backfilled once, before anything is stored.
 setupFingerprintHolders(db, asStoredKey);
 const firstHolderOf = db.prepare('SELECT holder_key, first_at FROM fingerprint_holders WHERE fingerprint = ?');
+const holderMove = createHolderMove(db);
+// What a change of keys keeps only for a while (staged boxes, snapshots, quarantine) goes when its
+// time is up, whether or not anyone changes keys again (holder-move.js sweep).
+try { holderMove.sweep(); } catch (e) { console.error('holder move sweep failed:', e.message); }
+setInterval(() => { try { holderMove.sweep(); } catch (e) { console.error('holder move sweep failed:', e.message); } }, 3_600_000).unref();
 // Ids a holder deleted stay deleted (tombstones.js): no save, dating row or restore brings one back.
 const { setupTombstones } = require('./tombstones.js');
 // How close an anchor and a deletion can be before /verify says their order is unknown: the
-// anchor skew allowed in lineage/batches.mjs (ANCHOR_CLOCK_SKEW_MS) plus the minute deletedAt
-// is rounded to.
+// anchor skew allowed in lineage/batches.mjs (ANCHOR_CLOCK_SKEW_MS) plus a minute. The order is
+// worked out here from the exact deletion time; the page is told only the day (/verify/:id).
 const DELETION_ORDER_WINDOW_MS = 5 * 60_000 + 60_000;
 const tombstones = setupTombstones(db);
 /**
@@ -609,6 +618,9 @@ app.use(
 // A holder's full record set travels on every save, so that one route takes more: as much
 // as a holder may keep (HOLDER_MAX_BYTES, below), so a full save always fits.
 app.put('/api/records', express.json({ limit: '40mb', verify: countWriteBytes }));
+// A change of keys stages a holder's rows sealed again (holder-move.js): up to 500 a request,
+// each as large as a record may be.
+app.put(HOLDER_MOVE_PATH, express.json({ limit: '40mb', verify: countWriteBytes }));
 // The app re-sends every licence on each save too. 512 KB carried a holder's licences in
 // plain text. Sealed, each is base64url (4/3) in a box, and padded to a bucket first
 // (CONTRACT.md #20: the next KiB below 16 KiB), so a set of small licences can grow
@@ -643,6 +655,19 @@ app.use((req, res, next) => {
   // Rows older code wrote with this key in plain text are converted before anything looks
   // for them, so every lookup below finds them (holder-key.js adoptPlaintextKey).
   if (given !== undefined && given.trim() !== '') adoptPlaintextKey(db, given.trim());
+  // A key handed over to a new one (holder-move.js, change keys) opens nothing, anywhere. Only
+  // the move itself still answers it, so a move whose answer was lost can be asked again.
+  if (given !== undefined && given.trim() !== '' && holderMove.isRetired(storedHolderKey(given.trim()))
+      && !(req.method === 'POST' && req.path === HOLDER_MOVE_PATH)) {
+    return res.status(410).json(holderMove.KEY_CHANGED);
+  }
+  // Held after a reversal (holder-move.js): the old key, which someone else may also hold, may
+  // only finish the change of keys its rightful holder named: read its records and licences to
+  // seal them again, and stage for and move to that one key. Nothing else.
+  if (given !== undefined && given.trim() !== '') {
+    const held = holderMove.holdRefusal(storedHolderKey(given.trim()), { method: req.method, path: req.path, body: req.body, movePath: HOLDER_MOVE_PATH });
+    if (held) return res.status(423).json(held);
+  }
   next();
 });
 
@@ -975,7 +1000,32 @@ const publicName = (r, granted, values) => {
   return hasClearName(r) && typeof r.strainName === 'string' ? r.strainName : undefined;
 };
 
-const publicView = (row, granted = new Set(), values = {}) => {
+/**
+ * When this registry first saw the record, as a stranger with its id is told (security review
+ * S1, 3 Dec 2026). It was the exact millisecond on every check page. A record's key is
+ * date stamped on chain seconds after it is sealed, and the stamp names the record's on-chain
+ * identity, so the exact time let anyone holding a label or a check link find that stamp and
+ * follow the identity's licences, parentage and proofs on the public ledger. The `sealed-at`
+ * grant hid the holder's own date and changed nothing, because this gave nearly the same time.
+ *
+ * Now: the day (UTC) unless the holder chose to show when it was sealed (`sealed-at`, as the
+ * holder set it and the link left it), and then to the minute. `registryFirstSeenPrecision`
+ * says which, so a page never prints a time it wasn't given. A day is what a check needs: the
+ * proven date is the batch's anchor, and the registry's own date is only "first stored by".
+ * The holder's own views (the export, the evidence bundle) keep the exact time.
+ *
+ * Not the whole answer: the record's batch is public by its proof code (/proof/:fp), with the
+ * batch's sealing time, and batches are sealed about hourly. So a stranger can still tell the
+ * hour a record was sealed; this takes away the second, not the hour.
+ */
+const publicFirstSeen = (firstSeen, exact) => {
+  if (!firstSeen) return { registryFirstSeen: null };
+  return exact
+    ? { registryFirstSeen: new Date(Math.floor(firstSeen / 60_000) * 60_000).toISOString(), registryFirstSeenPrecision: 'minute' }
+    : { registryFirstSeen: new Date(Math.floor(firstSeen / DAY_MS) * DAY_MS).toISOString(), registryFirstSeenPrecision: 'day' };
+};
+
+const publicView = (row, granted = new Set(), values = {}, { exactFirstSeen = false } = {}) => {
   const r = JSON.parse(row.body);
   const name = publicName(r, granted, values);
   return {
@@ -1006,8 +1056,9 @@ const publicView = (row, granted = new Set(), values = {}) => {
     ...(granted.has('sealed-at') ? { loggedAtClaimedByHolder: values.loggedAt ?? null } : {}),
     // When this registry first received THIS fingerprint. The registry's word, not a
     // ledger's. Reset whenever the stored fingerprint changes (see PUT /api/records), so
-    // it never vouches for content the registry had not yet seen.
-    registryFirstSeen: row.first_seen ? new Date(row.first_seen).toISOString() : null,
+    // it never vouches for content the registry had not yet seen. To the day unless the
+    // holder shows when it was sealed (publicFirstSeen).
+    ...publicFirstSeen(row.first_seen, exactFirstSeen),
     supersededBy: publicSupersededBy(r, row.holder_key),
     supersedes: publicSupersedes(r.supersedes),
   };
@@ -1332,6 +1383,122 @@ const holderList = (table) => {
 app.get('/api/records', holderList('records'));
 
 /**
+ * Change keys / hand over (holder-move.js; security review B1). Under the OLD key
+ * (x-holder-key), from the holder's browser:
+ *   PUT  /api/holder/move  { to, kind: "records"|"licenses", rows: [{ id, sealed }] }
+ *        stages each row's box sealed again with the new vault key; nothing held changes yet.
+ *        At most 500 rows a request. 200 { staged, rejected, waiting }: `waiting` is how many
+ *        sealed rows still need a box staged against what is held now.
+ *   POST /api/holder/move  { to }
+ *        in one transaction, swaps in every staged box and moves every row from the old key
+ *        to `to`, then refuses the old key everywhere (410, code "key-changed"). 200 { moved:
+ *        true, records, licences }; asked again after it went through, 200 { moved: true,
+ *        already: true }. 409 code "not-staged" with `waiting` while a row has no staged box
+ *        (or changed since it was staged), "target-not-empty" or "key-retired" for an unusable
+ *        new key, "moved-elsewhere" when the old key went to a different key.
+ */
+app.put(HOLDER_MOVE_PATH, (req, res) => {
+  const from = storedKeyOf(req);
+  if (!from) return res.status(401).json({ error: 'holder key required' });
+  const out = holderMove.stage(from, req.body);
+  if (out.status) return res.status(out.status).json({ error: out.error, ...(out.code ? { code: out.code } : {}) });
+  res.json(out);
+});
+app.post(HOLDER_MOVE_PATH, (req, res) => {
+  const from = storedKeyOf(req);
+  if (!from) return res.status(401).json({ error: 'holder key required' });
+  const { status, ...out } = holderMove.commit(from, req.body);
+  res.status(status ?? 200).json(out);
+});
+/**
+ * Registry operator only: undo a change of keys made by someone who shouldn't have (a holder key
+ * that leaked). Two steps, the written procedure in docs/reverse-a-key-change.md:
+ *   POST /admin/holder/move/reverse              { from, allowTo, holdHours?, note } asks for it
+ *        (within 14 days of the move; nothing changes yet; /alerts says one is waiting);
+ *   POST /admin/holder/move/reverse/:id/confirm  carries it out, no sooner than an hour later;
+ *   POST /admin/holder/move/reverse/:id/cancel   drops it.
+ *   POST /admin/holder/move/hold                 { from, allowTo, holdHours?, note } repoints an active hold.
+ * `from` and `allowTo` are stored keys (h1:…), never keys. Every step is in the log below.
+ */
+app.post('/admin/holder/move/reverse', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.requestReversal(req.body ?? {});
+  res.status(status ?? 200).json(out);
+});
+app.post('/admin/holder/move/reverse/:id/confirm', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.confirmReversal(req.params.id);
+  res.status(status ?? 200).json(out);
+});
+app.post('/admin/holder/move/reverse/:id/cancel', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.cancelReversal(req.params.id);
+  res.status(status ?? 200).json(out);
+});
+app.post('/admin/holder/move/hold', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.repointHold(req.body ?? {});
+  res.status(status ?? 200).json(out);
+});
+/**
+ * Registry operator only: undo a reversal made by mistake (fifth review), in two steps an hour
+ * apart like a reversal: POST /admin/holder/move/reverse/:id/undo { to, acknowledge?, note } asks
+ * (`to`: the stored key that gets the records back; `acknowledge`: a newer reversal's id, if any);
+ * POST /admin/holder/move/undo/:id/confirm carries it out; .../cancel drops it.
+ */
+app.post('/admin/holder/move/reverse/:id/undo', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.requestUndo({ reversal: req.params.id, to: req.body?.to, acknowledge: req.body?.acknowledge, note: req.body?.note });
+  res.status(status ?? 200).json(out);
+});
+app.post('/admin/holder/move/undo/:id/confirm', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.confirmUndo(req.params.id);
+  res.status(status ?? 200).json(out);
+});
+app.post('/admin/holder/move/undo/:id/cancel', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.cancelUndo(req.params.id);
+  res.status(status ?? 200).json(out);
+});
+/**
+ * Registry operator only: the copies a reversal or an undo couldn't put back, and putting one
+ * back once its key is free ({ note }); logged. /alerts says key-restore-failed while any is kept.
+ */
+app.get('/admin/holder/move/unrestored', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  res.json({ unrestored: holderMove.unrestoredList() });
+});
+app.post('/admin/holder/move/unrestored/:seq/put-back', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.putBackUnrestored({ seq: req.params.seq, note: req.body?.note });
+  res.status(status ?? 200).json(out);
+});
+/** Registry operator only: close a kept copy that won't go back ({ note }); logged; kept 30 days. */
+app.post('/admin/holder/move/unrestored/:seq/close', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.closeUnrestored({ seq: req.params.seq, note: req.body?.note });
+  res.status(status ?? 200).json(out);
+});
+/** Registry operator only: end a hold ({ from, note }). Holds have no end time of their own. */
+app.post('/admin/holder/move/hold/release', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.releaseHold(req.body ?? {});
+  res.status(status ?? 200).json(out);
+});
+/** Registry operator only: changes staged from one old key (?from=h1:…), by new key. */
+app.get('/admin/holder/move/staged', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.stagedFrom(req.query.from);
+  res.status(status ?? 200).json(out);
+});
+/** Registry operator only: the newest changes of keys and reversals (stored keys and times). */
+app.get('/admin/holder/move/log', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  res.json({ entries: holderMove.logEntries(req.query.limit) });
+});
+
+/**
  * What a holder may store (sealed records, CONTRACT.md #6; sealed.js has the rules). A
  * record is its public fields beside `sealed`; anything else at the top level is refused
  * by name, so nothing a holder typed is stored readable by mistake. New plaintext writes
@@ -1411,6 +1578,7 @@ app.put('/api/records', (req, res) => {
     const problem = recordRowProblem(item);
     if (problem) rejected.push({ id: item.id.slice(0, 128), reason: problem });
     else if (tombstones.isDeleted(item.id)) rejected.push(tombstones.refusal(item.id));
+    else if (holderMove.isReserved('records', item.id) && !holderOfId.get(item.id)) rejected.push(tombstones.reservedRefusal(item.id));
     else shaped.push(item);
   }
 
@@ -1868,6 +2036,10 @@ app.put('/api/records/dating', (req, res) => {
       seen.add(item.id);
       if (tombstones.isDeleted(item.id)) {
         rejected.push(tombstones.refusal(item.id));
+        continue;
+      }
+      if (holderMove.isReserved('records', item.id) && !holderOfId.get(item.id)) {
+        rejected.push(tombstones.reservedRefusal(item.id));
         continue;
       }
       const owner = holderOfId.get(item.id);
@@ -2630,6 +2802,10 @@ app.put('/api/licenses', (req, res) => {
   for (const item of req.body) {
     const problem = licenceRowProblem(item);
     if (problem) rejected.push({ id: typeof item?.id === 'string' ? item.id.slice(0, 128) : null, reason: problem });
+    // A deleted licence id stays deleted, and one a change-of-keys restore holds back can't be
+    // taken (tombstones.js, holder-move.js; eighth review).
+    else if (tombstones.licenceDeleted(item.id)) rejected.push(tombstones.licenceRefusal(item.id));
+    else if (holderMove.isReserved('licenses', item.id) && !db.prepare('SELECT 1 FROM licenses WHERE id = ?').get(item.id)) rejected.push(tombstones.reservedRefusal(item.id));
     else valid.push(item);
   }
   // The same byte ceiling as records, counted separately (deep dive, 8 Oct 2026).
@@ -2713,7 +2889,14 @@ app.delete('/api/licenses', (req, res) => {
   const removed = [];
   const notYours = [];
   db.transaction((list) => {
-    for (const id of list) (del.run(id, holder).changes > 0 ? removed : notYours).push(id);
+    const t = Date.now();
+    for (const id of list) {
+      if (del.run(id, holder).changes > 0) {
+        removed.push(id);
+        // Deleted for good: its id can't be saved again, by anyone (tombstones.js).
+        tombstones.markLicence(id, holder, t);
+      } else notYours.push(id);
+    }
   })(ids);
   res.json({
     ok: notYours.length === 0,
@@ -2809,17 +2992,23 @@ app.get('/verify/:id', (req, res) => {
     const evidence = batches && gone.fingerprint ? batches.evidenceFor(gone.fingerprint) : null;
     const proof = evidence?.proof ?? null;
     // The proof code is public (it is what a check link carries), so a page can tie its link
-    // to this record before it reports any date. The time is to the minute: enough to read.
+    // to this record before it reports any date. The deletion is given to the day, like the
+    // first-seen date (round 3 review): to the minute it told a stranger when the holder was
+    // at work. Before or after the anchor and the batch is still worked out here, exactly.
+    // As `deletedOn` (YYYY-MM-DD), and no longer `deletedAt` (fourth review): a check page from
+    // before reads deletedAt as a minute and compares it with the block time a minute either
+    // side, so midnight would make a block earlier that same day read "dated after the
+    // deletion". Without deletedAt, such a page says neither before nor after, and shows no date.
     const anchoredAt = proof?.anchor ? Date.parse(proof.anchor.anchoredAt) : NaN;
-    // anchoredAt is the operator's report and may be off by the anchor skew, and deletedAt is
-    // given to the minute: inside that window, before or after can't be told.
+    // anchoredAt is the operator's report and may be off by the anchor skew: inside that
+    // window, before or after can't be told.
     const window = DELETION_ORDER_WINDOW_MS;
     const sealedAt = evidence?.batch ? Date.parse(evidence.batch.sealedAt) : NaN;
     return res.status(404).json({
       found: false,
       deleted: true,
       deletedBy: 'record-holder',
-      deletedAt: new Date(Math.floor(gone.deleted_at / 60_000) * 60_000).toISOString(),
+      deletedOn: new Date(gone.deleted_at).toISOString().slice(0, 10),
       ...(gone.fingerprint ? { recordFingerprint: gone.fingerprint } : {}),
       anchored: Boolean(proof && proof.anchor),
       ...(proof && proof.anchor
@@ -2847,10 +3036,13 @@ app.get('/verify/:id', (req, res) => {
   const { on, notGranted, refused } = effectiveDisclosure(grant.show, req.query.show);
   // A plant record has no individual ID: the key is never answered (or listed) for one.
   if (!isAnimalRecord(r)) on.delete('individual-id');
+  // The holder's choice to show when it was sealed, before a stale value is taken out: the
+  // registry's own time is not a value that goes stale.
+  const exactFirstSeen = on.has('sealed-at');
   const { stale, pairingStale } = dropStale(on, grant, r);
   const values = grant.values ?? {};
 
-  const out = publicView(row, on, values);
+  const out = publicView(row, on, values, { exactFirstSeen });
   // Whether the record names its own key (lineage/key-binding.mjs). The binding itself is
   // never sent: it says nothing without the key's salt, which only the holder's links
   // carry. A check page uses this to refuse a link to a bound record that leaves the key's
@@ -3168,6 +3360,7 @@ app.get('/embed/:id', (req, res) => {
   const show = req.query.show;
   const grant = grantFor(row, req.params.id);
   const { on, notGranted, refused } = effectiveDisclosure(grant.show, show);
+  const exactFirstSeen = on.has('sealed-at'); // as /verify: the holder's choice, stale or not
   const { stale, pairingStale } = dropStale(on, grant, r);
 
   // The name only as /verify gives it: published by the holder, or a row from before names
@@ -3182,7 +3375,7 @@ app.get('/embed/:id', (req, res) => {
     // show it. The registry's date is separate and always shown, because it is what the
     // record's integrity claim is measured from.
     ...(on.has('sealed-at') ? { sealedAt: grant.values?.loggedAt } : {}),
-    registryFirstSeen: row.first_seen ? new Date(row.first_seen).toISOString() : null,
+    ...publicFirstSeen(row.first_seen, exactFirstSeen),
     supersededBy: publicSupersededBy(r, row.holder_key),
     supersedes: publicSupersedes(r.supersedes),
     // Current names here, as before; /verify keeps the older ones its page reads.
@@ -3309,6 +3502,9 @@ app.post('/transfers/:id/receipt', (req, res) => {
   const holder = header || (inBody ?? '').trim();
   if (!holder) return res.status(401).json({ error: 'holder key required' });
   if (!header) adoptPlaintextKey(db, holder);
+  if (holderMove.isRetired(storedHolderKey(holder))) return res.status(410).json(holderMove.KEY_CHANGED);
+  const heldBody = holderMove.holdRefusal(storedHolderKey(holder), { method: req.method, path: req.path, body: req.body, movePath: HOLDER_MOVE_PATH });
+  if (heldBody) return res.status(423).json(heldBody);
   const { code, ...out } = transfers.attachReceipt({ transferId: req.params.id, holderKey: holder, attestationId });
   res.status(out.error ? (code ?? 400) : 200).json(out);
 });
@@ -3634,8 +3830,9 @@ app.get('/proof/:commitment', (req, res) => {
 
 /**
  * A record's own RFC 3161 timestamp (lineage/record-stamps.mjs), asked for the moment the
- * registry took its proof code. Public, like /proof: the token stamps the proof code's 32 raw
- * bytes, and anyone checks it with `openssl ts -verify` or the SDK's verifyTimestampToken.
+ * registry took its proof code. For the record's holder, and public only when the holder shows
+ * when it was sealed (instantAllowed, above): the token stamps the proof code's 32 raw bytes,
+ * and whoever has it checks it with `openssl ts -verify` or the SDK's verifyTimestampToken.
  *   200 { status: 'stamped', stamps, tokens: [{ kind: 'rfc3161', token, tsa, genTime, qualified?, signer? }],
  *         stillAsking?, note }   one token per TSA that has answered (VEILCORE_TSA_URL may list several)
  *   202 { status: 'queued' }      asked for, none back yet
@@ -3643,9 +3840,28 @@ app.get('/proof/:commitment', (req, res) => {
  *                                 code this registry never took, or one no record carries now: the
  *                                 same answer for each, so it says nothing about which
  */
+/**
+ * Who may read a record's own timestamp (security review S1, 3 Dec 2026). Its time is to the
+ * second, and a proof code is public on every check page, so served to anyone it gave back the
+ * exact moment publicFirstSeen no longer gives (and with it the record's key stamp on chain).
+ * Now: the holder of a record with this proof code (x-holder-key), or anyone when that record's
+ * holder chose to show when it was sealed (`sealed-at`). Anyone else gets the same answer as for
+ * a proof code with no timestamp of its own.
+ */
+const recordsWithProofCode = db.prepare("SELECT id, holder_key FROM records WHERE json_extract(body, '$.recordFingerprint') = ?");
+const instantAllowed = (req, commitment) => {
+  const me = storedKeyOf(req);
+  for (const row of recordsWithProofCode.all(commitment)) {
+    if (me && row.holder_key === me) return true;
+    if (grantFor(row, row.id).show.has('sealed-at')) return true;
+  }
+  return false;
+};
+
 app.get('/proof/:commitment/instant', (req, res) => {
   if (!/^[0-9a-f]{64}$/.test(req.params.commitment)) return res.status(400).json({ error: 'a proof code is 64 lowercase hex characters' });
   if (!recordStamps) return res.status(503).json({ error: 'starting' });
+  if (!instantAllowed(req, req.params.commitment)) return res.status(404).json({ status: 'none' });
   const out = recordStamps.instantFor(req.params.commitment);
   if (!out) return res.status(404).json({ status: 'none' });
   if (out.status === 'queued') return res.status(202).json(out);
@@ -3659,6 +3875,7 @@ app.get('/proof/:commitment/instant', (req, res) => {
  */
 app.get('/proof/:commitment/instant.tst', (req, res) => {
   if (!/^[0-9a-f]{64}$/.test(req.params.commitment)) return res.status(400).json({ error: 'a proof code is 64 lowercase hex characters' });
+  if (!instantAllowed(req, req.params.commitment)) return res.status(404).json({ error: 'no timestamp of its own for this proof code' });
   const token = recordStamps?.tokenFor(req.params.commitment, typeof req.query.tsa === 'string' ? req.query.tsa : undefined);
   if (!token) return res.status(404).json({ error: 'no timestamp of its own for this proof code' });
   res.type('application/octet-stream').set('Content-Disposition', 'attachment; filename="instant.tst"').send(token);
@@ -4359,6 +4576,14 @@ app.get('/.well-known/veilcore-registry', (_req, res) => {
  *                       Batches sealed while VEILCORE_OTS=off were never sent and don't count
  *   disk-low            the volume has less than a fifth free, or less than twice the
  *                       database (a backup needs room for two temporary copies)
+ *   key-reversal-pending  a reversal of a change of keys (or an undo of one) was asked for and
+ *                       waits to be confirmed (docs/reverse-a-key-change.md): check it was you
+ *   key-hold-old        a hold after a reversal has been open for over 30 days: help the holder
+ *                       finish, or release it
+ *   key-restore-failed  a reversal or an undo couldn't put a row back (its key was taken); the
+ *                       copy is kept in holder_move_unrestored: put it back or close it
+ * And warnings, which don't turn it red (`warnings`, only when there are any):
+ *   key-copy-closed     a kept copy was closed in the last 24 hours: check it was you
  */
 app.get('/alerts', (_req, res) => {
   const problems = [];
@@ -4373,6 +4598,17 @@ app.get('/alerts', (_req, res) => {
     if (b.large) problems.push('database-large');
   }
   if (tsaOn && batches?.tsaBehind()) problems.push('timestamps-behind');
+  // A reversal of a change of keys is waiting to be confirmed (holder-move.js): whoever watches
+  // this sees it during the hour before it can be carried out, so a leaked token can't do it quietly.
+  if (holderMove.pendingReversals() > 0) problems.push('key-reversal-pending');
+  // A hold after a reversal still open after 30 days: finish it with the holder, or release it.
+  if (holderMove.oldHolds() > 0) problems.push('key-hold-old');
+  // A row a reversal or an undo couldn't put back, kept aside (holder-move-restore.js).
+  if (holderMove.unrestored() > 0) problems.push('key-restore-failed');
+  // A kept copy closed in the last day: not a problem, but worth a look (a leaked operator token
+  // could otherwise close one quietly).
+  const warnings = [];
+  if (holderMove.recentlyClosed() > 0) warnings.push('key-copy-closed');
   if (process.env.VEILCORE_OTS !== 'off' && batches?.otsBehind()) problems.push('ots-behind');
   if (DB_PATH !== ':memory:') {
     try {
@@ -4385,7 +4621,7 @@ app.get('/alerts', (_req, res) => {
       /* not every system reports it; nothing to say then */
     }
   }
-  res.status(problems.length ? 503 : 200).json({ ok: problems.length === 0, problems });
+  res.status(problems.length ? 503 : 200).json({ ok: problems.length === 0, problems, ...(warnings.length ? { warnings } : {}) });
 });
 
 app.get('/admin/backup', (req, res) => {
@@ -4455,11 +4691,12 @@ app.get('/records/:localId', (req, res) => {
   const grant = grantFor(row, req.params.localId);
   const on = new Set(grant.show);
   const r = JSON.parse(row.body);
+  const exactFirstSeen = on.has('sealed-at'); // as /verify
   const { stale, pairingStale } = dropStale(on, grant, r);
   // The lab receipts' sample details, as /verify answers them, under the same grant.
   const custody = on.has('attestation-status') ? publicCustody(req.params.localId, row, r, grant.values ?? {}, pairingStale) : [];
   res.set('Access-Control-Allow-Origin', '*').json({
-    ...publicView(row, on, grant.values ?? {}),
+    ...publicView(row, on, grant.values ?? {}, { exactFirstSeen }),
     ...(custody.length ? { custody } : {}),
     ...(stale.length ? { staleGrant: stale } : {}),
   });

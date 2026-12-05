@@ -50,8 +50,14 @@ export const ANCHOR_CLOCK_SKEW_MS = 5 * 60_000;
 /** Thrown inside a seal's write when a pending record went away while the batch was built. */
 const PENDING_CHANGED = new Error('pending set changed');
 
-/** What GET /batches lists for each batch. */
-const LIST_COLS = 'batch_id, root, sealed_at, record_count, anchor, ots_status, ots_error, ots_bitcoin_height, ots_bitcoin_time, ots IS NOT NULL AS has_ots';
+/**
+ * What GET /batches lists for each batch. Not how many records it holds (security review S2,
+ * 3 Dec 2026): while few people use VeilCore, one batch is about one person's session, and its
+ * count and time told anyone how much a holder recorded and when. Checking a record needs only
+ * its proof, the batch root and the anchor; the root commits to every leaf, so a count added
+ * nothing a witness could check. The holder's own evidence and export leave it out too.
+ */
+const LIST_COLS = 'batch_id, root, sealed_at, anchor, ots_status, ots_error, ots_bitcoin_height, ots_bitcoin_time, ots IS NOT NULL AS has_ots';
 
 /** Stamp retries per batch before the timer stops trying (the operator route still works). */
 const MAX_STAMP_ATTEMPTS = 10;
@@ -575,7 +581,6 @@ export const createBatches = (db) => {
           batchId: b.batch_id,
           root: b.root,
           sealedAt: new Date(b.sealed_at).toISOString(),
-          recordCount: b.record_count,
           anchor: b.anchor ? describeAnchor(JSON.parse(b.anchor)) : null,
           earlierAnchors: this.earlierAnchors(b.batch_id),
           opentimestamps: ots
@@ -740,7 +745,7 @@ export const createBatches = (db) => {
       const batches = batchRows.map((b) => {
         const ots = otsEntry(b);
         return {
-          batchId: b.batch_id, root: b.root, sealedAt: new Date(b.sealed_at).toISOString(), recordCount: b.record_count,
+          batchId: b.batch_id, root: b.root, sealedAt: new Date(b.sealed_at).toISOString(),
           anchor: b.anchor ? describeAnchor(JSON.parse(b.anchor)) : null,
           // The .ots file itself, not a link to this server: an export must stand on its own.
           opentimestamps: ots ? {

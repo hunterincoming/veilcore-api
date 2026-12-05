@@ -775,13 +775,23 @@ save whose correction link (`supersedes`, `supersededBy`) newly names a deleted 
 with `code: "links-deleted"` and `field`: the row itself is live. A proof code not yet in a
 batch is never batched: a row deleted or changed while a batch is being built is left out and
 the tree built again from the rest (`leftOutWhileSealing`). `GET /verify/:id` answers 404 with
-`{ found: false, deleted: true, deletedBy: "record-holder", deletedAt, recordFingerprint?,
-anchored, anchor?, anchoredRelativeToDeletion?, sealedRelativeToDeletion? }`: `deletedAt` is to
-the minute; the proof code lets a check page tie its link to the record before reporting a
-date. `anchoredRelativeToDeletion` is `before` or `after` only outside the anchor skew plus that
+`{ found: false, deleted: true, deletedBy: "record-holder", deletedOn, recordFingerprint?,
+anchored, anchor?, anchoredRelativeToDeletion?, sealedRelativeToDeletion? }`: `deletedOn` is the
+UTC day (`YYYY-MM-DD`, since 4 Dec 2026). It replaces `deletedAt`, which was to the minute and
+told a stranger when the holder was at work; it is left out rather than sent as midnight, because
+a check page from before compares it with a block time a minute either side and would call a block
+earlier that day "after the deletion". The proof code lets a check page tie its link to the record
+before reporting a date. The two comparisons below use the exact deletion
+time. `anchoredRelativeToDeletion` is `before` or `after` only outside the anchor skew plus a
 minute (otherwise `unknown`), since the anchor time is the operator's report;
 `sealedRelativeToDeletion` compares two times on this registry's own clock. `/health` lists
 `record-tombstones-v1`.
+
+A deleted licence id stays deleted too (since 4 Dec 2026, table `license_tombstones`): `PUT
+/api/licenses` refuses that id per row with `code: "deleted"`, from any holder. So someone who
+deletes a licence can't save the same id again under a second key and keep it from its holder.
+While a change of keys is being reversed, the id of a record or licence the reversal set aside is
+reserved for 30 days: a save of it is refused with `code: "reserved"` (see Changing keys).
 
 ### Obligations (round 3, P5)
 
@@ -1008,6 +1018,18 @@ record's name; an animal's name) only under the `name` grant, or for a row saved
 round 5 that still carries its name in the clear: the holder's check link carries the name
 after the #, which never reaches this registry.
 
+- `registryFirstSeen` is **to the day** (UTC midnight), with `registryFirstSeenPrecision:
+  "day"`, unless the holder grants `sealed-at`: then to the minute, with
+  `registryFirstSeenPrecision: "minute"` (3 Dec 2026). The exact time let anyone holding a
+  record's id find the record's key stamp on chain by its time. The holder's own export and
+  evidence bundle keep the exact time. This narrows the time to the hour, not the day: the
+  record's batch (`/proof/:fingerprint`, public by the proof code) carries the batch's sealing
+  time, and batches are sealed about hourly. The same proof also says roughly how big the batch
+  was: its path has one step per level of the tree, so its length is about log2 of the number of
+  records in the batch, and an empty path means the record was alone in it. Not padded: padding
+  the path, or filling batches with dummy entries, changes the proof format of SPEC section 5
+  that the SDK, the mirror and every published checker verify, and it can't change proofs
+  already published. That is a spec change of its own.
 - `disclosed` is **always present**: the granted keys in this response, in the **older**
   names (`own`, `dna`, `lineage`, `sealed`, `parents`, `method`), which is what the verify
   page reads. A granted field is present if and only if its key is listed. An absent field
@@ -1063,6 +1085,109 @@ page knows it is an animal. Vectors:
 
 A lab code for an animal record gives the lab, in the sealed offer, the animal's individual
 ID and scheme, species, breed and sex; never its herd, pedigree or notes.
+
+## Changing keys: handing over to new keys (3 Dec 2026)
+
+A holder key and a vault key used to be for life: someone who once had them (a coordinator who
+left, a lost backup file) could read and delete the holder's records for good. A holder can now
+move everything to a new holder key and a new vault key (`holder-move.js`; the site's
+`docs/change-keys.md`). Both requests carry the **old** key in `x-holder-key`:
+
+- `PUT /api/holder/move` `{ "to": "<new holder key>", "kind": "records" | "licenses", "rows":
+  [{ "id", "sealed" }] }`: stages each sealed row's box sealed again with the new vault key (the
+  same size as the box it replaces). Nothing held changes yet, so a phone that loses signal
+  loses nothing. At most 500 rows a request. 200 `{ staged, rejected, waiting }`.
+- `POST /api/holder/move` `{ "to" }`: in one transaction, swaps in every staged box and moves
+  every row of every table from the old key to the new one. From then on the old key gets
+  `410 { code: "key-changed" }` on every route. Asked again after it went through: 200
+  `{ moved: true, already: true }`. 409 `not-staged` (with `waiting`) while a sealed row has no
+  box staged against what is held now (one changed since it was staged counts),
+  `target-not-empty` or `key-retired` for a new key that holds records or was retired before,
+  `moved-elsewhere` when the old key already went to another key.
+
+The new key must hold nothing. A retired key is never accepted again, as an old or a new key.
+Staging is kept per new key, so staging for one new key never disturbs another's. A key that
+received a move can't move on for 24 hours (`429 move-too-soon`).
+
+Whoever holds the old key can change keys, including someone who should have lost access. Within
+14 days, the registry operator can reverse such a change.
+- Two steps at least an hour apart: `POST /admin/holder/move/reverse`, then
+  `.../reverse/:id/confirm`. `/alerts` says `key-reversal-pending` in between.
+- The rows go back exactly as they were at the move, from a snapshot. What the other key held
+  goes into quarantine.
+- The old key is then held: it's refused everywhere except to finish the change to the named new
+  key.
+- While a reversal waits, the key that received the move can't move on (`423 on-hold`).
+- The old key is held after a reversal: it may read its records and licences, and stage for and
+  move to the named new key, which may already hold rows; nothing else. A hold has no end time:
+  it ends with that move, or when the operator releases it (`POST /admin/holder/move/hold/release`).
+  For a day after a release, the old key can move only to that key (`429 move-too-soon`).
+- What someone else did since the move stays: a delivery the move brought that a buyer then took,
+  an obligation a record's holder then accepted, and deliveries between the other key and someone
+  else. The rest goes into quarantine.
+- A reversal made by mistake can be undone in the same two steps:
+  `POST /admin/holder/move/reverse/:id/undo { to, acknowledge?, note }`, then
+  `/admin/holder/move/undo/:id/confirm`. `to` names the key that gets the records back, and a
+  newer reversal of the same old key must be named in `acknowledge`. What others did meanwhile
+  (a delivery taken, a royalty accepted) stays, by the same rule a reversal uses. This is
+  possible while its quarantine is kept and the old key is still held.
+- A hold can't be pointed at a retired key, or at either key of the change. `/alerts` says
+  `key-hold-old` for a hold open over 30 days.
+- `GET /admin/holder/move/log` is an append-only log of every move and reversal, by stored key
+  and time.
+
+Rows go back by each table's own key, and only the holder's own columns change. Every column of
+every such table has an owner in `holder-move-restore.js` `OWNERSHIP`, and a test checks the list
+against the schema. Another test (`test/holder-move-round8.test.mjs`) lists every table that a change of keys doesn't
+touch, with why and with each of its columns by name, so a new table or column fails until someone
+has looked at it. A column whose name looks like a holder, or that holds a key's stored form
+(`h1:…`, alone or inside a JSON value) or a bare 64-hex value, must be moved or be listed with the
+reason it isn't. Tables made only under a setting (`lab_results_store`, the backup's and the
+re-stamp's) are found by their `CREATE TABLE` in the source and must be listed too; their values
+can't be checked, as the test doesn't make them. A lab's uploads
+(`lab_results.receiver`) follow its key, so its daily limit doesn't start again when it changes
+keys.
+
+A restore never frees what must stay reserved. A proof code's first holder stays recorded. A
+deleted record or licence id stays deleted unless the restore brings that same id back. The id of
+a row a restore sets aside is reserved for 30 days (`code: "reserved"` on a save). A copy from an
+older snapshot that lacks a column added since leaves that column as it is now.
+
+A copy that can't go back is kept in `holder_move_unrestored`, and `/alerts` says
+`key-restore-failed`. `GET /admin/holder/move/unrestored` lists them. Once the place is free,
+`POST /admin/holder/move/unrestored/:seq/put-back { note }` puts one back, under the key it was
+kept for (its box is sealed for that key). It answers 409 with `still-taken` (the place is still
+taken), `deleted` (its id was deleted for good since), `reversed-since` (the operator reversed that
+key since), `moved-on` or `closed`, and nothing changes. `POST
+/admin/holder/move/unrestored/:seq/close { note }` closes one that won't go back: it leaves
+`/alerts` (which warns `key-copy-closed`, not red, for 24 hours), its id is free again to anyone
+(the record is re-made as a new record with a new id), and it is deleted 30 days later. Both are
+logged with the record's id. A hold can't be released while a copy is kept for its key (`409
+kept-copies`), and a later restore never drops or shortens an open copy's reservation. While a copy is
+open, its id is reserved and the key it was kept for can't change keys (`423 kept-copies`), so it
+can always go back; the association's app says so and tries again later. An undo is possible for 30 days after its reversal, by the clock,
+the same 30 days the reversal's reserved ids are kept.
+
+A paid plan from before the change follows the holder back. A plan bought by the key that took
+over, during the window, stays with that key and isn't handed to the holder. Cancel or refund it
+at the payment provider. Records that key saved during the window stay counted against it, not
+against the holder's free allowance (`billing_counted`, `billing_free_corrections`).
+
+`test/holder-move-property.test.mjs` runs 2,000 seeded random sequences of 30 steps against the
+invariants (`PROPERTY_RUNS`, `PROPERTY_STEPS`, `PROPERTY_SEED`). It fails if the generator stops
+reaching any path (a restore keeping rows for others, a row that can't go back, an undo, a
+put-back and others) as often as it should. `node test/mutants/holder-move-mutants.mjs` breaks
+each rule on purpose and says which tests catch it (`--named` runs the named tests too).
+
+What is kept, and for how long: staged boxes 7 days; a move's snapshot (every row it moved,
+sealed rows still sealed, including a record deleted after the move) 14 days, or longer while a
+reversal asked for in that time waits; quarantine 30 days
+after the reversal; the log for good. `sweep()` removes what is due, hourly. The written
+procedure, including how the rightful holder shows it is theirs, is
+[docs/reverse-a-key-change.md](docs/reverse-a-key-change.md).
+What this can't do: take back anything someone copied while they had the old keys, or the
+sealed rows in this registry's own backups until they expire. A record's on-chain secrets are
+the holder's to move on chain; this registry never has them.
 
 ## Reading a holder's records and licences (8 Oct 2026)
 
@@ -1688,7 +1813,7 @@ Each message's fingerprint (SHA-256 of `iv.ct`) joins the next batch, so the hou
 dates it on Midnight and `GET /proof/:fingerprint` proves when it was received. Limits:
 2,000 messages a deal, 50 new deals and 500 messages a day per client (an
 IPv6 client by its /48). A channel nobody wrote to within a week is deleted; messages are kept
-for as long as the deal lasts. A batch's `recordCount` counts the deal messages in it too. There is no total cap, which an attacker
+for as long as the deal lasts. A batch's record count (no longer public) counts the deal messages in it too. There is no total cap, which an attacker
 could fill to stop every honest license: watch the database's size instead.
 
 ## License notices
@@ -2056,7 +2181,9 @@ before. A proof code whose record was deleted before its turn is dropped. When a
 deleted, or its proof code changes, its timestamp rows are deleted in the same transaction, and
 nothing is served for a proof code no record carries. Public:
 
-- `GET /proof/:commitment/instant`: 200 `{ status: "stamped", tokens: [{ kind: "rfc3161", token, tsa, genTime, qualified?, signer? }], stillAsking?, note }`, 202 `{ status: "queued" }`, or 404 `{ status: "none" }` (none of its own, never taken, or no record carries it now: one answer for all three).
+- `GET /proof/:commitment/instant` (since 3 Dec 2026 only for the holder of a record with
+  this proof code, with `x-holder-key`, or for anyone when that record's holder grants
+  `sealed-at`; anyone else gets the 404 below): 200 `{ status: "stamped", tokens: [{ kind: "rfc3161", token, tsa, genTime, qualified?, signer? }], stillAsking?, note }`, 202 `{ status: "queued" }`, or 404 `{ status: "none" }` (none of its own, never taken, or no record carries it now: one answer for all three).
 - `GET /proof/:commitment/instant.tst?tsa=<address>`: one token as DER, for
   `openssl ts -verify -data <proof code as 32 raw bytes> -in instant.tst -token_in -CAfile <chain>`.
 
@@ -2131,6 +2258,11 @@ and what it does not cover.
 
 `GET /batches` takes `?limit=` (1-500) and `?before=<batchId>` for pages, newest first, and
 answers `next` (null on the last page). Without them it answers every batch, as before.
+Since 3 Dec 2026 it no longer lists how many records each batch holds (`record_count`): while
+few people use VeilCore, one batch is about one person's session, so the count showed how much
+someone recorded and when. Checking a record needs only its proof, the batch root and the
+anchor. A mirror copy made before keeps the counts it has; a listing without one is not a
+conflict.
 
 What it is not: it is only as independent as whoever runs it. Our own copy (a public
 repository updated by a scheduled GitHub workflow, `scripts/mirror/archive-workflow.yml`)
