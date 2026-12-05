@@ -467,6 +467,47 @@ job is off or for a registry without one.
 Check with `GET $API/proof/<a recordFingerprint in that batch>`: `anchor.network` is
 `mainnet` and `anchor.testNetwork` is `false`.
 
+## Identifiers out of addresses: `POST /call` (4 Dec 2026)
+
+Railway logs every request to this service: path, client IP, user agent, time and status. It
+keeps that log 90 days on every plan, and it can't be turned off, redacted or deleted early
+(the plan only sets how far back we can see it). So `GET /proof/<proof code>` or
+`GET /api/records/<record id>/disclosure` tied that record to the asker's IP for 90 days.
+
+`POST /call` takes the same request with the address in the body:
+
+```
+POST /call
+content-type: application/json   (text/plain works too, so a public lookup needs no pre-flight)
+x-holder-key: ...                (as the route itself wants; headers pass through)
+
+{ "method": "GET", "path": "/proof/<proof code>" }
+{ "method": "PUT", "path": "/api/records/<id>/disclosure", "body": { ... } }
+```
+
+It hands the request to the route `path` names, as if it had come in at that address: the same
+handler, holder-key check, rate limit and answer. A forwarded write counts as a write, in
+requests and in bytes. Every answer carries `X-VeilCore-Via-Body: 1` and `Cache-Control:
+no-store`. Only the routes in `via-body.js` (`VIA_BODY_ROUTES`) can be reached; anything else,
+or a path with `..`, `//`, `\`, `#` or an encoded `/`, `\` or `.`, is a 400.
+
+**Not moved, and why.** `PUT /vault/:id` and `PUT /account-copy/:id` (bodies up to 3 MB with
+their own limit), `GET /embed/:id` (other sites frame it by address), `GET /attesters/:key` (a
+lab's public key, published to be looked up), operator-only routes, and routes with no
+identifier in the address.
+
+**Old addresses.** Every old address keeps working unchanged while sites and kits already out
+there use them (deprecated, not removed). The site sends through `/call` from its next deploy,
+and falls back to the old address only when a registry has no `/call`. Remove the old
+addresses no sooner than 90 days after that deploy, and only after a check that nothing still
+uses them.
+
+**What still leaks.** Railway still logs the client's IP, user agent and timing of each
+`/call`. Requests made close together (for example a proof lookup, then its batch's files) can
+still be told apart by size and timing. Check links people open in a browser
+(`veilcore.org/verify/<id>?fp=<proof code>`) are served by Vercel, which logs their path; that
+is the site's, not this service's.
+
 ## Sealed records: what this registry holds (16 Oct 2026)
 
 The site's `CONTRACT.md` for sealed records is the wire contract; this is the registry's
