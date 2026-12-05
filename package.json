@@ -25,7 +25,7 @@
     "veilcore-records": "0.15.0"
   },
   "engines": {
-    "node": "24.11.1"
+    "node": "24.x"
   },
   "allowScripts": {
     "better-sqlite3": false

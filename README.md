@@ -37,9 +37,7 @@ npm test        # sets VEILCORE_OTS=off; no calendar is contacted
 npm start       # PORT, default 8787
 ```
 
-Node 24.11.1, exactly, in both `.nvmrc` and `engines.node`. Railway reads `engines.node` before
-`.nvmrc`, so a range there (`24.x`) would let it run whatever 24 release is newest that day,
-untested. To move to a new Node release, change both in one PR (a test checks they match).
+Node 24 (`.nvmrc` 24.11.1, `engines.node` 24.x), so Railway does not pick its own default.
 
 `veilcore-records` (the SDK) is pinned exactly, at 0.15.0: the registry checks every
 batch and attestation with it (and the holder's browser every record's fingerprint, since

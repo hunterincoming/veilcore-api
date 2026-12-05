@@ -24,7 +24,7 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e  #v6.4.0
         with:
-          # Exact version from .nvmrc, the one Railway runs (engines.node, the same version).
+          # Exact version from .nvmrc, the one Railway runs (engines.node 24.x).
           node-version-file: .nvmrc
 
       # better-sqlite3 compiles from source here (node-gyp, the runner's compiler).

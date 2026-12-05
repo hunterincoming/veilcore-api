@@ -92,18 +92,9 @@ test('veilcore-records is pinned at exactly 0.15.0 and that is what is installed
   assert.equal(JSON.parse(readFileSync(require.resolve('veilcore-records/package.json'), 'utf8')).version, '0.15.0');
 });
 
-// Railway (Railpack) takes the Node version from engines.node before .nvmrc, so a range there
-// would let it run an untested release. And a caret on compact-runtime would let a fresh
-// install move past the version the lockfile and the tests have.
-test('Node is pinned exactly, the same in engines.node and .nvmrc', () => {
-  const pkg = JSON.parse(readFileSync(here('../package.json'), 'utf8'));
-  const nvmrc = readFileSync(here('../.nvmrc'), 'utf8').trim().replace(/^v/, '');
-  assert.match(nvmrc, /^\d+\.\d+\.\d+$/);
-  assert.equal(pkg.engines.node, nvmrc);
-  const lock = JSON.parse(readFileSync(here('../package-lock.json'), 'utf8'));
-  assert.equal(lock.packages[''].engines.node, nvmrc);
-});
-
+// A caret on compact-runtime would let a fresh install move past the version the lockfile
+// and the tests have. Node stays on 24.x on purpose: Railway builds the newest 24 release, so
+// the registry picks up Node security releases without a change here.
 test('compact-runtime is pinned to exactly 0.16.0, the version the lockfile has', () => {
   const pkg = JSON.parse(readFileSync(here('../package.json'), 'utf8'));
   const lock = JSON.parse(readFileSync(here('../package-lock.json'), 'utf8'));
