@@ -531,14 +531,25 @@ const windows = new Map();
 const LIMITS = { write: 120, read: 600, webhook: 1200 }; // per minute
 const isRead = (req) => req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS';
 const isPaddleWebhook = (req) => req.method === 'POST' && req.path === '/api/billing/paddle';
-const rateLimit = (req, res, next) => {
-  const kind = isPaddleWebhook(req) ? 'webhook' : isRead(req) ? 'read' : 'write';
+// POST /call (via-body.js) counts as a read here, before its body is read; when what it
+// forwards is a write, the forward counts once more against the write window (below).
+const isViaBodyCall = (req) => req.method === 'POST' && req.path === '/call';
+/** Count one request of this kind for this client; true when it is over the limit. */
+const overLimit = (req, kind) => {
   const minute = Math.floor(Date.now() / 60_000);
   const key = `${kind}:${clientBucket(req.ip)}`;
   const w = windows.get(key);
   const n = w && w.minute === minute ? w.n + 1 : 1;
   boundedSet(windows, key, { minute, n }, (v) => v.minute !== minute);
-  if (n > LIMITS[kind]) return res.status(429).json({ error: 'too many requests; try again in a minute' });
+  return n > LIMITS[kind];
+};
+const TOO_MANY = { error: 'too many requests; try again in a minute' };
+const { viaBody, markViaBody } = require('./via-body.js');
+const rateLimit = (req, res, next) => {
+  const kind = isPaddleWebhook(req) ? 'webhook' : isRead(req) || isViaBodyCall(req) ? 'read' : 'write';
+  // /call's refusal is /call's answer: marked, so a client never re-sends it by address.
+  if (isViaBodyCall(req)) markViaBody(res);
+  if (overLimit(req, kind)) return res.status(429).json(TOO_MANY);
   next();
 };
 app.use(rateLimit);
@@ -568,6 +579,33 @@ const countWriteBytes = (req, _res, buf) => {
     throw err;
   }
 };
+
+/**
+ * POST /call (via-body.js): a proof code, record ID or other identifier in the body instead of
+ * the address, so Railway's request log, which keeps every path with the client's IP for 90
+ * days, shows only "/call". The forwarded request then meets the same body limits, holder-key
+ * check and routes as at its own address. A forwarded write is counted as a write, in requests
+ * and in bytes.
+ */
+const VIA_BODY_LIMIT = 512 * 1024;
+app.use(
+  viaBody({
+    parse: express.json({
+      limit: VIA_BODY_LIMIT,
+      type: ['application/json', 'text/plain'],
+      verify: (req, _res, buf) => { req.viaBodyBytes = buf.length; },
+    }),
+    onForward: (req, res, method) => {
+      if (method === 'GET') return false;
+      if (overLimit(req, 'write')) { res.status(429).json(TOO_MANY); return true; }
+      if (!chargeWriteBytes(req, req.viaBodyBytes ?? 0)) {
+        res.status(429).json({ error: 'daily write allowance for this address used up; try again tomorrow' });
+        return true;
+      }
+      return false;
+    },
+  }),
+);
 // A holder's full record set travels on every save, so that one route takes more: as much
 // as a holder may keep (HOLDER_MAX_BYTES, below), so a full save always fits.
 app.put('/api/records', express.json({ limit: '40mb', verify: countWriteBytes }));
