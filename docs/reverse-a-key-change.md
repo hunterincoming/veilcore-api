@@ -89,9 +89,9 @@ What confirming does:
   the leaver deleted come back.
 - The answer gives the true counts: `restoredRows`; `notRestored` by table, for a row whose
   place someone else has taken since; `quarantinedRows`; and records and licences at the move
-  and now. Check them. **If `notRestored` isn't empty, deal with it before the association
-  finishes its change of keys** (see "When a row can't go back"): a copy can go back only under
-  the key it was kept for, before that key moves on.
+  and now. Check them. If `notRestored` isn't empty, deal with each copy (see "When a row can't
+  go back"): the association can't finish its change of keys until every copy kept for its old
+  key is put back or closed.
 - The leaver's key is retired.
 - The old key is then **held**, with no end time: it is refused everywhere (`423 on-hold`)
   except to read its records and licences, and to stage for and move to `allowTo`. The hold ends
@@ -100,7 +100,12 @@ What confirming does:
   good. The association's site needs the reads to seal everything again for its new key.
   They show the leaver nothing new: the leaver has the old vault key, and nothing can be added
   under the old key during the hold. The move to `allowTo` goes through even if `allowTo` already
-  holds records (a device that took the new backup may have saved some).
+  holds records (a device that took the new backup may have saved some). It waits, though, while
+  a copy kept for the old key is still open (`423 kept-copies`, with how many): a copy can go
+  back only under the key it was kept for, so the move waits until you put it back or close it.
+  The association's app says so in plain words and tries again later. Before this rule, an app
+  that had staged everything before the leaver struck finished with one request the moment the
+  reversal went through, and the copy was stuck for good (tenth review).
 - For a day after you release a hold, the old key can still move only to `allowTo` (`429
   move-too-soon`).
 - `409 moved-again`: the rows moved on from the leaver's key. Reverse that later move first. A
@@ -164,27 +169,35 @@ Through the registry's own routes that place stays free:
 So a place is taken only by a row changed outside those routes (by hand in the database, or by
 loading a backup), or after a reservation ran out. If it happens, the copy is not dropped. It is
 kept in `holder_move_unrestored`, the answer counts it under `notRestored`, and `/alerts` says
-`key-restore-failed` until you deal with it. Nothing sweeps that table.
+`key-restore-failed` until you put it back or close it. While it is open:
+- its id is reserved, with no end date, so nobody can take the place while you free it;
+- the key it was kept for can't change keys (`423 kept-copies`), so it can always go back.
 
 1. List them: `GET /admin/holder/move/unrestored`. Each has a number (`seq`), the table, the copy,
-   the key it was for (`for`) and why it couldn't go back.
+   the key it was for (`for`), why it couldn't go back, and `closedAt` once closed.
 2. Find what holds the place now, and talk to the association. If the row there shouldn't be
    there, move it aside yourself (keep a copy).
 3. Put the copy back: `POST /admin/holder/move/unrestored/:seq/put-back { note }`. It goes back
-   only under the key it was kept for, and only while that key hasn't moved on. **So do this
-   before the association finishes its change of keys**; the hold keeps the old key in place
-   until then, and the association's app then seals the copy for its new key with the rest. It
-   is logged, and the alert clears once none are left. Refusals change nothing:
+   only under the key it was kept for. The association's app then seals it for its new key with
+   the rest when it finishes. It is logged, and the alert clears once no copy is open.
+   Refusals change nothing:
    - `409 still-taken`: another row still has its place.
    - `409 deleted`: its id was deleted for good since (by whoever had the place). A copy put back
      over that would be refused on the holder's next save, and its app would remove it.
-   - `409 moved-on`: the key it was kept for has changed keys since. The copy's box is sealed for
-     the old key: under the new one the holder couldn't open it, every later save of theirs would
-     be refused (one vault key per holder), and they couldn't change keys again.
    - `409 reversed-since`: you reversed that key's change since, so which side the copy belongs
      to is your call.
-   In each of those cases the copy stays kept. Give it to the association by hand if you decide
-   it is theirs: it is sealed, and their backup of the key it was saved under opens it.
+   - `409 moved-on`: the key changed keys since. An open copy stops that now; it can only happen
+     for a copy kept before this rule, or one changed by hand.
+   - `409 closed`: the copy was closed.
+4. Or close it: `POST /admin/holder/move/unrestored/:seq/close { note }`, when it can't or
+   shouldn't go back. It is logged; it leaves `/alerts`; its id is free again; the key it was kept
+   for can change keys again; and the copy is kept 30 more days, then the hourly sweep deletes it.
+
+What the association can do with a closed copy: VeilCore can't open it (it is sealed for the old
+vault key, which VeilCore never has). The association may still have the record on a device that
+had it, or in a backup file made before the change (a backup file holds the records as well as
+the keys). From there it can make the record again, as a new record. Tell it which record it was
+(the id) before you close the copy.
 
 ## What reversing can't do
 
@@ -215,7 +228,13 @@ kept in `holder_move_unrestored`, the answer counts it under `notRestored`, and 
   deal channels, signatures made with a lab key, and things done on chain. Deliveries with other
   people stay with them (above).
 - A row whose place was taken outside the registry's routes is not put back until you free the
-  place, and only before the association finishes (see "When a row can't go back").
+  place; the association's change of keys waits until you put it back or close it (see "When a
+  row can't go back").
+- **Anyone holding the old key can make the association's devices drop an agreement**, before the
+  change: deleting it leaves a tombstone, and a device that later saves that agreement is refused
+  ("deleted") and removes its own copy, as for records. This is the same trade-off as for records
+  (a deleted id must stay deleted, or a second key could take it). A reversal puts the agreement
+  back from the snapshot, and the devices load it again.
 - On-chain record secrets aren't touched by any of this.
 - **Royalties and parentage the moved key accepted** stay. Say the leaver, as the moved key,
   accepted an obligation on one of the association's records: a royalty that its own second key
@@ -239,9 +258,10 @@ holder's own columns, and only on rows where that side is the holder's. Every ot
 exactly as it is now. Rows are matched on the table's own key, never on SQLite's rowid. A test
 fails if a column is added to one of those tables without an owner. Another test lists every
 other table, with why it holds no holder and each of its columns by name, so a new table or column
-fails until someone has looked at it. A column that names a holder, by its name or by holding a
-key's stored form or a bare 64-hex value, must either be moved by a change of keys or be listed in
-that test with the reason it isn't. A
+fails until someone has looked at it; tables made only under a setting are found by their
+`CREATE TABLE` in the source. A column that names a holder, by its name or by holding a key's
+stored form (alone or inside a JSON value) or a bare 64-hex value, must either be moved by a change
+of keys or be listed in that test with the reason it isn't. A
 property test runs 2,000 random sequences of 30 steps. After every step it checks that nothing
 the holder saved is lost or left as the leaver changed it, that nothing a third party did is
 reverted, that no delivery is taken twice, and that nothing reserved is taken by another key. It

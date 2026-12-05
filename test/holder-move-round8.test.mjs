@@ -360,7 +360,7 @@ test('the operator can put a kept-aside copy back once its key is free; logged; 
   assert.ok(!(await call('GET', '/alerts')).json.problems.includes('key-restore-failed'));
 });
 
-test('a kept-aside copy goes back during the hold, and the holder then finishes with it; after it finished, it can’t go back (sealed for the old key)', async () => {
+test('a kept-aside copy goes back during the hold, and the holder then finishes with it; while one is kept, the holder can’t finish', async () => {
   const { holder: K, vault: kv, records } = await holderWith(3, 'K8-PN');
   const L = key();
   await move(K, kv, L);
@@ -372,24 +372,34 @@ test('a kept-aside copy goes back during the hold, and the holder then finishes 
   assert.deepEqual(rev.json.notRestored, { records: 2 });
   const seqOf = (id) => db.prepare("SELECT seq FROM holder_move_unrestored WHERE json_extract(row_json, '$.id') = ?").get(id).seq;
   const [first, second] = records.slice(0, 2).map((r) => seqOf(r.id));
-  // During the hold: the first goes back under the old key, and the association's change of keys
-  // then seals it for its new key with the rest.
+  // During the hold: the first goes back under the old key; it leaves the list at once.
   db.prepare('DELETE FROM records WHERE id = ? AND holder_key = ?').run(records[0].id, S(Z));
   const p = await op(`/admin/holder/move/unrestored/${first}/put-back`, { note: 'ticket 12' });
   assert.equal(p.status, 200, JSON.stringify(p.json));
   assert.deepEqual(p.json, { putBack: true, table: 'records' });
   assert.equal(db.prepare('SELECT holder_key FROM records WHERE id = ?').get(records[0].id).holder_key, S(K));
-  const av = await move(K, kv, A);
+  const listed = (await call('GET', '/admin/holder/move/unrestored', undefined, undefined, asOperator)).json.unrestored.map((u) => u.seq);
+  assert.ok(!listed.includes(first), 'a copy put back is no longer listed');
+  assert.ok(listed.includes(second));
+  // The second is still kept: the association can't finish yet (it would strand the copy).
+  const nv = randomBytes(32);
+  await siteStages(K, kv, A, nv);
+  const early = await call('POST', '/api/holder/move', K, { to: A });
+  assert.equal(early.status, 423, JSON.stringify(early.json));
+  assert.equal(early.json.code, 'kept-copies');
+  assert.equal(early.json.kept, 1);
+  // The operator closes it (the record isn't coming back); then the association finishes, and the
+  // first copy is sealed for its new key with the rest.
+  const c = await op(`/admin/holder/move/unrestored/${second}/close`, { note: 'ticket 12: the association has it on paper' });
+  assert.equal(c.status, 200, JSON.stringify(c.json));
+  assert.equal((await call('POST', '/api/holder/move', K, { to: A })).status, 200);
   assert.equal(db.prepare('SELECT holder_key FROM records WHERE id = ?').get(records[0].id).holder_key, S(A));
   const box = JSON.parse(db.prepare('SELECT body FROM records WHERE id = ?').get(records[0].id).body).sealed;
-  assert.equal(openForTest({ id: records[0].id, sealed: box }, av).strainName, records[0].strainName);
-  // After it finished: the second can't go back (its box is sealed for the old key), and stays kept.
-  db.prepare('DELETE FROM records WHERE id = ? AND holder_key = ?').run(records[1].id, S(Z));
+  assert.equal(openForTest({ id: records[0].id, sealed: box }, nv).strainName, records[0].strainName);
+  // A closed copy doesn't go back.
   const late = await op(`/admin/holder/move/unrestored/${second}/put-back`, { note: 'ticket 12' });
   assert.equal(late.status, 409, JSON.stringify(late.json));
-  assert.equal(late.json.code, 'moved-on');
-  assert.equal(db.prepare('SELECT 1 FROM records WHERE id = ?').get(records[1].id), undefined);
-  assert.ok(db.prepare('SELECT 1 FROM holder_move_unrestored WHERE seq = ?').get(second));
+  assert.equal(late.json.code, 'closed');
   // And the holder can still save everything it has.
   const cur = await call('GET', '/api/records', A);
   const again = await call('PUT', '/api/records', A, cur.json);
@@ -473,7 +483,7 @@ const NOT_MOVED_TABLES = {
   holder_move_rows: { why: 'the change of keys’ own bookkeeping', columns: ['from_key', 'to_key', 'kind', 'id', 'was_iv', 'sealed', 'staged_at'] },
   holder_move_snapshot: { why: 'the change of keys’ own bookkeeping', columns: ['seq', 'from_key', 'tbl', 'row_json', 'taken_at'] },
   holder_move_undos: { why: 'the change of keys’ own bookkeeping', columns: ['id', 'reversal_id', 'ack', 'note', 'requested_at', 'state', 'done_at'] },
-  holder_move_unrestored: { why: 'the change of keys’ own bookkeeping', columns: ['seq', 'action_id', 'for_key', 'tbl', 'row_json', 'reason', 'at'] },
+  holder_move_unrestored: { why: 'the change of keys’ own bookkeeping', columns: ['seq', 'action_id', 'for_key', 'tbl', 'row_json', 'reason', 'at', 'closed_at'] },
   holder_moves: { why: 'the change of keys’ own bookkeeping', columns: ['from_key', 'to_key', 'moved_at', 'by_operator'] },
   license_answers: { why: 'licensees’ signed answers, by statement', columns: ['statement', 'answer', 'reference_hash', 'signature', 'received_at', 'due_on'] },
   license_invites: { why: 'licence invites, by their own tokens and nonces', columns: ['id', 'identity', 'label', 'created_at', 'accept_token_hash', 'issuer_token_hash', 'commit_hash', 'accepted_at', 'issuer_nonce', 'nonce_at', 'commitment', 'issuer_record', 'licensee_nonce', 'revealed_at', 'issue_tx', 'issued_at', 'activate_tx', 'activated_at'] },
@@ -481,6 +491,23 @@ const NOT_MOVED_TABLES = {
   payment_receipts: { why: 'payment partners’ signed receipts, by statement', columns: ['statement_fingerprint', 'partner', 'reference', 'receipt', 'signature', 'received_at'] },
   prove_requests: { why: 'proof requests, by a random id', columns: ['id', 'identity', 'challenge', 'asker', 'created_at', 'answers', 'answer_token_hash'] },
   retractions: { why: 'labs’ retractions, by attestation id', columns: ['attestation_id', 'body', 'retracted_at'] },
+  // Made only under a setting, so not in this test's schema; listed from their CREATE TABLE.
+  lab_results_store: { why: 'which database a lab results folder belongs to (LAB_RESULTS_DIR)', columns: ['id'] },
+  backup_lab_files: { why: 'which lab result files the backup has sent', columns: ['id', 'sent_at'] },
+  restamps: { why: 'yearly re-stamps of batch roots', columns: ['restamp_id', 'root', 'made_at', 'counts', 'entries', 'ots', 'ots_status', 'ots_error', 'ots_attempts', 'bitcoin_height', 'bitcoin_time'] },
+  restamp_ots_answers: { why: 'Bitcoin timestamp answers for a re-stamp', columns: ['id', 'restamp_id', 'calendar', 'answer', 'received_at', 'bitcoin_height', 'bitcoin_time'] },
+};
+/**
+ * Columns that hold JSON naming holders by their stored form, and why that is right: the change
+ * of keys' own copies, which go back through the restore (holder-move-restore.js), never read as
+ * a holder's rows.
+ */
+const JSON_HOLDS_KEYS = {
+  'holder_move_snapshot.row_json': 'a move’s copy of a row as it was',
+  'holder_move_quarantine.row_json': 'a row a reversal set aside',
+  'holder_move_before.row_json': 'a row as it was before a reversal',
+  'holder_move_unrestored.row_json': 'a copy that couldn’t go back',
+  'holder_move_log.note': 'the log’s details (the reversal’s allowTo)',
 };
 /** Columns whose name looks like a holder's but isn't one, with why. */
 const NOT_MOVED = {
@@ -550,13 +577,38 @@ test('every table and column is moved by a change of keys or listed with why not
       if (HOLDER_LIKE.test(c) && !NOT_MOVED[k]) problems.push(`${k} (by its name)`);
       if (NOT_MOVED[k]) continue;
       if (db.prepare(`SELECT 1 FROM ${t} WHERE typeof(${c}) = 'text' AND ${c} LIKE 'h1:%' LIMIT 1`).get()) problems.push(`${k} (holds a key’s stored form)`);
+      // A key's stored form inside a JSON (or any text) value: a holder named where no move reaches.
+      if (!JSON_HOLDS_KEYS[k] && db.prepare(`SELECT 1 FROM ${t} WHERE typeof(${c}) = 'text' AND ${c} NOT LIKE 'h1:%' AND ${c} GLOB '*h1:[0-9a-f][0-9a-f][0-9a-f][0-9a-f]*' LIMIT 1`).get()) {
+        problems.push(`${k} (holds a key’s stored form inside its value)`);
+      }
       if (!HEX_NOT_A_KEY[k] && db.prepare(`SELECT 1 FROM ${t} WHERE typeof(${c}) = 'text' AND length(${c}) = 64 AND lower(${c}) NOT GLOB '*[^0-9a-f]*' LIMIT 1`).get()) {
         problems.push(`${k} (holds a bare 64-hex value: a key not hashed?)`);
       }
     }
   }
+  // Every table the source can make, under any setting (a table made only under a setting isn't
+  // in this test's schema, so it is found by its CREATE TABLE).
+  const fs = require('node:fs');
+  const pathMod = require('node:path');
+  const root = pathMod.join(pathMod.dirname(require.resolve('../server.js')));
+  const sources = [];
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (['node_modules', 'test', '.git'].includes(e.name)) continue;
+      const full = pathMod.join(dir, e.name);
+      if (e.isDirectory()) walk(full);
+      else if (/\.(c?js|mjs)$/.test(e.name)) sources.push(full);
+    }
+  };
+  walk(root);
+  for (const f of sources) {
+    // Only statements (a name followed by its column list), not comments that mention one.
+    for (const m of fs.readFileSync(f, 'utf8').matchAll(/CREATE TABLE IF NOT EXISTS ([a-z_0-9]+)\s*\(/g)) {
+      if (!OWNERSHIP[m[1]] && !NOT_MOVED_TABLES[m[1]]) problems.push(`${m[1]} (made in ${pathMod.relative(root, f)}, listed nowhere)`);
+    }
+  }
   assert.deepEqual(problems, [], 'move these with a change of keys (MOVE_COLUMNS and OWNERSHIP), or list them with why not');
-  for (const k of [...Object.keys(NOT_MOVED), ...Object.keys(HEX_NOT_A_KEY)]) {
+  for (const k of [...Object.keys(NOT_MOVED), ...Object.keys(HEX_NOT_A_KEY), ...Object.keys(JSON_HOLDS_KEYS)]) {
     const [t, c] = k.split('.');
     assert.ok(db.prepare(`SELECT 1 FROM pragma_table_info('${t}') WHERE name = ?`).get(c), `${k} is listed but not in the schema`);
   }

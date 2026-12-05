@@ -6,8 +6,8 @@
 //   node test/mutants/holder-move-mutants.mjs R3 B2      only these
 //
 // Each mutant edits the files in place and puts them back afterwards, even on Ctrl-C, so run it
-// on a clean checkout. R1-R8 are the ninth review's mutants (adapted where the code they changed
-// was rewritten); B1-B13 are the builder's. A mutant whose text is no longer found is reported,
+// on a clean checkout. R1-R8 are the ninth review's mutants and K1-K9 the tenth's (adapted where
+// the code they changed was rewritten); B1-B17 are the builder's. A mutant whose text is no longer found is reported,
 // not skipped silently.
 //
 // SPDX-License-Identifier: Apache-2.0
@@ -36,6 +36,25 @@ const MUTANTS = {
     ['server.js', "else if (holderMove.isReserved('records', item.id) && !holderOfId.get(item.id))", "else if (holderMove.isReserved('records', item.id))"]]],
   R8: ['a tombstone kept when the restore puts its id back', [
     ['holder-move-restore.js', 'if (o.reservesFor && (byTbl.get(o.reservesFor.table)?.has(JSON.stringify([now[o.key[0]]])) !== true))', 'if (o.reservesFor)']]],
+  K1: ['put-back follows the chain and relabels the copy for the newest key (the round-9 rule)', [
+    ['holder-move.js', "        if (m) {\n          return { status: 409, error: 'the key it was kept for has changed keys since", "        if (false) {\n          return { status: 409, error: 'the key it was kept for has changed keys since"],
+    ['holder-move.js', "        const row = fromJson(u.row_json);\n        const res = restorer.putBackOne", "        const row = fromJson(u.row_json);\n        if (m) { let live = u.for_key; for (let i = 0; i < 50; i++) { const mm = movedTo.get(live); if (!mm) break; live = mm.to_key; } for (const c of ['holder_key', 'holder', 'from_holder']) if (row && row[c] === u.for_key) row[c] = live; }\n        const res = restorer.putBackOne"]]],
+  K2: ['over-strict: put-back only while the key is held (refuses an undo copy under a live key)', [
+    ['holder-move.js', '        if (m?.by_operator) {', '        if (m?.by_operator || !activeHold(u.for_key, now)) {']]],
+  K3: ['put-back checks the record tombstones for every table (licence over a deleted licence id)', [
+    ['holder-move-restore.js', '    const tomb = tombstoneOf[tbl];', "    const tomb = 'record_tombstones';"]]],
+  K4: ['put-back leaves the kept copy listed (the alert never clears)', [
+    ['holder-move.js', "        db.prepare('DELETE FROM holder_move_unrestored WHERE seq = ?').run(u.seq);", '        void u.seq;']]],
+  K5: ['undo ends one millisecond after the reservations (>= to >)', [
+    ['holder-move.js', 'if (now - r.done_at >= QUARANTINE_TTL_MS || !db.prepare', 'if (now - r.done_at > QUARANTINE_TTL_MS || !db.prepare']]],
+  K6: ['a lab’s upload receiver no longer moves with the key', [
+    ['holder-move.js', "  ['lab_results', 'receiver'],\n", '']]],
+  K7: ['the move ignores rows with nothing staged (a copy put back after staging moves sealed for the old vault)', [
+    ['holder-move.js', 'if (!s || !held || s.was_iv !== held.iv) { n++; continue; }', 'if (!s) continue; if (!held || s.was_iv !== held.iv) { n++; continue; }']]],
+  K8: ['the daily timestamp count no longer moves with the key', [
+    ['holder-move.js', "  ['record_timestamp_usage', 'holder'],\n", '']]],
+  K9: ['deleted-licence tombstones no longer move with the key', [
+    ['holder-move.js', "  ['license_tombstones', 'holder_key'],\n", '']]],
   B1: ['silent drop of a row that can’t go back', [
     ['holder-move-restore.js', "        unrestored.push({ tbl: t, row, reason: 'its key is taken by another row' });\n        continue;", '        continue;']]],
   B2: ['no overlay in the record JSON', [
@@ -65,6 +84,15 @@ const MUTANTS = {
   B13: ['free-allowance counts follow every row (KH9-10)', [
     ['holder-move-restore.js', "  billing_counted: { kind: 'follow', onlyCopiedFollow: true,", "  billing_counted: { kind: 'follow',"],
     ['holder-move-restore.js', "  billing_free_corrections: { kind: 'follow', onlyCopiedFollow: true,", "  billing_free_corrections: { kind: 'follow',"]]],
+  B14: ['the move goes ahead while a copy is kept for the key (KH10-2)', [
+    ['holder-move.js', '        if (kept > 0) {', '        if (false) {']]],
+  B15: ['a kept copy’s id not reserved when it is kept (KH10-5)', [
+    ['holder-move.js', "      if (RESERVE_IDS_OF.includes(u.tbl) && typeof u.row?.id === 'string') reserveId.run(u.tbl, u.row.id, WHILE_OPEN);", '']]],
+  B16: ['a closed copy stays on /alerts and keeps blocking the move', [
+    ['holder-move.js', "  const unrestoredCount = db.prepare('SELECT COUNT(*) AS n FROM holder_move_unrestored WHERE closed_at IS NULL');", "  const unrestoredCount = db.prepare('SELECT COUNT(*) AS n FROM holder_move_unrestored');"],
+    ['holder-move.js', "  const openKeptFor = db.prepare('SELECT COUNT(*) AS n FROM holder_move_unrestored WHERE for_key = ? AND closed_at IS NULL');", "  const openKeptFor = db.prepare('SELECT COUNT(*) AS n FROM holder_move_unrestored WHERE for_key = ?');"]]],
+  B17: ['a closed copy can still be put back', [
+    ['holder-move.js', "        if (u.closed_at) return { status: 409, error: 'that copy was closed', code: 'closed' };", '']]],
 };
 
 const args = process.argv.slice(2);
@@ -88,6 +116,7 @@ const run = (testFiles) => {
 const namedFiles = ['test/holder-move.test.mjs', 'test/holder-move-round3.test.mjs', 'test/holder-move-round4.test.mjs',
   'test/holder-move-round5.test.mjs', 'test/holder-move-round6.test.mjs', 'test/holder-move-round7.test.mjs',
   'test/holder-move-round8.test.mjs', 'test/holder-move-round9.test.mjs', 'test/holder-move-round9-billing.test.mjs',
+  'test/holder-move-round10.test.mjs',
   'test/attack-holder-move.test.mjs', 'test/record-tombstones.test.mjs'];
 let survived = 0;
 try {

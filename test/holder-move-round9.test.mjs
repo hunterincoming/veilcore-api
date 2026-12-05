@@ -5,8 +5,8 @@
 //     ("What reversing can't do");
 //   - KH9-2: an undo ends by the clock at the same instant as the ids its reversal reserved;
 //   - KH9-3: a copy whose id was deleted for good since is never put back over the tombstone;
-//   - KH9-4, KH9-5: put-back while the place is taken, and after the holder moved on (refused:
-//     the copy is sealed for the old key, and under the new one it would lock the holder out);
+//   - KH9-4, KH9-5: put-back while the place is taken; the association can't finish while a copy
+//     is kept for its old key (tenth review), and a closed copy never goes back;
 //   - KH9-6: put-back never follows a reversal by the operator to the other side;
 //   - KH9-7: a deleted licence id stays deleted, for its own holder too;
 //   - KH9-8, KH9-9: reserved licence ids, and reserved record ids through the dating route;
@@ -270,15 +270,20 @@ test('KH9-4: put-back with the place still taken: 409, nothing changes; a note a
   assert.ok(db.prepare('SELECT 1 FROM holder_move_unrestored WHERE seq = ?').get(seq));
 });
 
-test('KH9-5: put-back after the association finished its change of keys: 409 moved-on, the copy stays kept, and the association can still save', async () => {
+test('KH9-5: while a copy is kept for the old key, the association can’t finish; once the operator closes it, it can, and the closed copy never goes back', async () => {
   const { K, kv, Z, A, rec, seq } = await unrestoredFor('K9-5');
-  const av = await move(K, kv, A);
+  const av = randomBytes(32);
+  await siteStages(K, kv, A, av);
+  const m = await call('POST', '/api/holder/move', K, { to: A });
+  assert.equal(m.status, 423, JSON.stringify(m.json));
+  assert.equal(m.json.code, 'kept-copies');
+  assert.equal((await op(`/admin/holder/move/unrestored/${seq}/close`, { note: 'x' })).status, 200);
+  assert.equal((await call('POST', '/api/holder/move', K, { to: A })).status, 200);
   db.prepare('DELETE FROM records WHERE id = ? AND holder_key = ?').run(rec.id, S(Z));
   const p = await op(`/admin/holder/move/unrestored/${seq}/put-back`, { note: 'x' });
   assert.equal(p.status, 409, JSON.stringify(p.json));
-  assert.equal(p.json.code, 'moved-on');
+  assert.equal(p.json.code, 'closed');
   assert.equal(holderOfRecord(rec.id), undefined);
-  assert.ok(db.prepare('SELECT 1 FROM holder_move_unrestored WHERE seq = ?').get(seq));
   const s = await call('PUT', '/api/records', A, [sealForTest(await makeRecord('K9-5-after'), av)]);
   assert.equal(s.json.count, 1, JSON.stringify(s.json));
 });

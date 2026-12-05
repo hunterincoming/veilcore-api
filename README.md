@@ -1098,7 +1098,10 @@ every such table has an owner in `holder-move-restore.js` `OWNERSHIP`, and a tes
 against the schema. Another test (`test/holder-move-round8.test.mjs`) lists every table that a change of keys doesn't
 touch, with why and with each of its columns by name, so a new table or column fails until someone
 has looked at it. A column whose name looks like a holder, or that holds a key's stored form
-(`h1:…`) or a bare 64-hex value, must be moved or be listed with the reason it isn't. A lab's uploads
+(`h1:…`, alone or inside a JSON value) or a bare 64-hex value, must be moved or be listed with the
+reason it isn't. Tables made only under a setting (`lab_results_store`, the backup's and the
+re-stamp's) are found by their `CREATE TABLE` in the source and must be listed too; their values
+can't be checked, as the test doesn't make them. A lab's uploads
 (`lab_results.receiver`) follow its key, so its daily limit doesn't start again when it changes
 keys.
 
@@ -1110,10 +1113,13 @@ older snapshot that lacks a column added since leaves that column as it is now.
 A copy that can't go back is kept in `holder_move_unrestored`, and `/alerts` says
 `key-restore-failed`. `GET /admin/holder/move/unrestored` lists them. Once the place is free,
 `POST /admin/holder/move/unrestored/:seq/put-back { note }` puts one back, under the key it was
-kept for, only while that key hasn't moved on (its box is sealed for that key). It answers 409
-with `still-taken` (the place is still taken), `deleted` (its id was deleted for good since),
-`moved-on` (the key changed keys since) or `reversed-since` (the operator reversed it since), and
-nothing changes. It is logged. An undo is possible for 30 days after its reversal, by the clock,
+kept for (its box is sealed for that key). It answers 409 with `still-taken` (the place is still
+taken), `deleted` (its id was deleted for good since), `reversed-since` (the operator reversed that
+key since), `moved-on` or `closed`, and nothing changes. `POST
+/admin/holder/move/unrestored/:seq/close { note }` closes one that won't go back: it leaves
+`/alerts`, its id is free again, and it is deleted 30 days later. Both are logged. While a copy is
+open, its id is reserved and the key it was kept for can't change keys (`423 kept-copies`), so it
+can always go back; the association's app says so and tries again later. An undo is possible for 30 days after its reversal, by the clock,
 the same 30 days the reversal's reserved ids are kept.
 
 A paid plan from before the change follows the holder back. A plan bought by the key that took

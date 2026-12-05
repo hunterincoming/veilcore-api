@@ -81,6 +81,10 @@ const REVERSAL_DELAY_MS = 3600_000;
 const REVERSAL_EXPIRY_MS = 72 * 3600_000;
 /** What a reversal took into quarantine is deleted this long after the reversal. */
 const QUARANTINE_TTL_MS = 30 * 86_400_000;
+/** A kept copy the operator closed is deleted this long after it was closed (sweep). */
+const CLOSED_COPY_TTL_MS = 30 * 86_400_000;
+/** A kept copy's id is reserved this long while the copy is open: until it is put back or closed. */
+const WHILE_OPEN = Number.MAX_SAFE_INTEGER;
 /** A hold still open after this long shows on /alerts. */
 const HOLD_ALERT_MS = 30 * 86_400_000;
 /** A hold's `until` while it lasts: it has no end time, only a release (releaseHold) or the move. */
@@ -230,6 +234,10 @@ const createHolderMove = (db) => {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('holder_move_holds') WHERE name = 'since'").get()) {
     db.exec('ALTER TABLE holder_move_holds ADD COLUMN since INTEGER');
   }
+  // When the operator closed a kept copy it couldn't put back (tenth review); NULL while open.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('holder_move_unrestored') WHERE name = 'closed_at'").get()) {
+    db.exec('ALTER TABLE holder_move_unrestored ADD COLUMN closed_at INTEGER');
+  }
   const tableNames = () => new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => t.name));
   const hasColumn = (t, c) => !!db.prepare(`SELECT 1 FROM pragma_table_info('${t}') WHERE name = ?`).get(c);
   /** The move columns of tables that exist now (modules made later are looked up again on a move). */
@@ -270,7 +278,9 @@ const createHolderMove = (db) => {
   const oldHolds = db.prepare('SELECT COUNT(*) AS n FROM holder_move_holds WHERE until >= ? AND since IS NOT NULL AND since < ?');
   const restorer = createRestore(db);
   const addUnrestored = db.prepare('INSERT INTO holder_move_unrestored (action_id, for_key, tbl, row_json, reason, at) VALUES (?,?,?,?,?,?)');
-  const unrestoredCount = db.prepare('SELECT COUNT(*) AS n FROM holder_move_unrestored');
+  const unrestoredCount = db.prepare('SELECT COUNT(*) AS n FROM holder_move_unrestored WHERE closed_at IS NULL');
+  const openKeptFor = db.prepare('SELECT COUNT(*) AS n FROM holder_move_unrestored WHERE for_key = ? AND closed_at IS NULL');
+  const dropClosedCopies = db.prepare('DELETE FROM holder_move_unrestored WHERE closed_at IS NOT NULL AND closed_at < ?');
   const reserveId = db.prepare('INSERT OR REPLACE INTO holder_move_reserved (tbl, id, until) VALUES (?,?,?)');
   const unreserveId = db.prepare('DELETE FROM holder_move_reserved WHERE tbl = ? AND id = ?');
   const reservedId = db.prepare('SELECT 1 FROM holder_move_reserved WHERE tbl = ? AND id = ? AND until > ?');
@@ -284,6 +294,9 @@ const createHolderMove = (db) => {
     const byTable = {};
     for (const u of list) {
       addUnrestored.run(actionId, forKey, u.tbl, toJson(u.row), u.reason, now);
+      // Its id is reserved from now until it is put back or closed, so nobody can take it while
+      // the operator frees the place (tenth review KH10-5).
+      if (RESERVE_IDS_OF.includes(u.tbl) && typeof u.row?.id === 'string') reserveId.run(u.tbl, u.row.id, WHILE_OPEN);
       byTable[u.tbl] = (byTable[u.tbl] ?? 0) + 1;
     }
     return byTable;
@@ -456,6 +469,14 @@ const createHolderMove = (db) => {
         const hold = activeHold(from, now);
         if (hold && hold.allow_to !== to) {
           return { status: 423, error: 'after a reversal by the operator, this key may move only to the new key its holder named, for now', code: 'on-hold', ...untilOf(hold) };
+        }
+        // Copies kept for this key that the operator hasn't put back or closed yet: they can go
+        // back only under this key (sealed for its vault key), so it can't move on until then.
+        // Otherwise an app that had staged everything finished at once after the reversal and the
+        // copy was stuck for good (tenth review KH10-2).
+        const kept = openKeptFor.get(from).n;
+        if (kept > 0) {
+          return { status: 423, error: `VeilCore is putting ${kept} of this key’s records back first; try again later`, code: 'kept-copies', kept };
         }
         // The move into this key is waiting to be reversed: it can't move on meanwhile, or the
         // reversal would find the rows gone (round 3 review, K5).
@@ -648,6 +669,7 @@ const createHolderMove = (db) => {
         snapshots: dropOldSnaps.run(now - REVERSAL_WINDOW_MS, now - REVERSAL_EXPIRY_MS).changes,
         quarantine: dropOldQuarantine.run(now - QUARANTINE_TTL_MS).changes + dropOldBefore.run(now - QUARANTINE_TTL_MS).changes,
         reserved: dropOldReserved.run(now).changes,
+        closedCopies: dropClosedCopies.run(now - CLOSED_COPY_TTL_MS).changes,
       };
     },
 
@@ -662,8 +684,30 @@ const createHolderMove = (db) => {
 
     /** Operator: the copies kept aside, oldest first (stored keys, never keys). */
     unrestoredList() {
-      return db.prepare('SELECT seq, action_id, for_key, tbl, row_json, reason, at FROM holder_move_unrestored ORDER BY seq').all()
-        .map((u) => ({ seq: u.seq, action: u.action_id, for: u.for_key, table: u.tbl, row: fromJson(u.row_json), reason: u.reason, at: new Date(u.at).toISOString() }));
+      return db.prepare('SELECT seq, action_id, for_key, tbl, row_json, reason, at, closed_at FROM holder_move_unrestored ORDER BY seq').all()
+        .map((u) => ({
+          seq: u.seq, action: u.action_id, for: u.for_key, table: u.tbl, row: fromJson(u.row_json), reason: u.reason,
+          at: new Date(u.at).toISOString(), ...(u.closed_at ? { closedAt: new Date(u.closed_at).toISOString() } : {}),
+        }));
+    },
+
+    /**
+     * Operator: close a kept copy that can't or won't go back (deleted since, moved on, reversed
+     * since, or decided otherwise), with a note; logged. It leaves /alerts, no longer holds its key
+     * or its id, and is kept 30 more days (CLOSED_COPY_TTL_MS) before the sweep deletes it.
+     */
+    closeUnrestored({ seq, note } = {}, now = Date.now()) {
+      if (typeof note !== 'string' || !note.trim() || note.length > 500) return { status: 400, error: 'note is required, at most 500 characters' };
+      return db.transaction(() => {
+        const u = db.prepare('SELECT * FROM holder_move_unrestored WHERE seq = ?').get(Number(seq));
+        if (!u) return { status: 404, error: 'no copy kept aside with that number' };
+        if (u.closed_at) return { closed: true, already: true, deleteAfter: new Date(u.closed_at + CLOSED_COPY_TTL_MS).toISOString() };
+        db.prepare('UPDATE holder_move_unrestored SET closed_at = ? WHERE seq = ?').run(now, u.seq);
+        const row = fromJson(u.row_json);
+        if (RESERVE_IDS_OF.includes(u.tbl) && typeof row?.id === 'string') unreserveId.run(u.tbl, row.id);
+        log.run(now, 'unrestored-closed', u.for_key, u.for_key, JSON.stringify({ seq: u.seq, table: u.tbl, note: note.trim() }));
+        return { closed: true, deleteAfter: new Date(now + CLOSED_COPY_TTL_MS).toISOString() };
+      }).immediate();
     },
 
     /**
@@ -676,6 +720,7 @@ const createHolderMove = (db) => {
       return db.transaction(() => {
         const u = db.prepare('SELECT * FROM holder_move_unrestored WHERE seq = ?').get(Number(seq));
         if (!u) return { status: 404, error: 'no copy kept aside with that number' };
+        if (u.closed_at) return { status: 409, error: 'that copy was closed', code: 'closed' };
         // Only under the key it was kept for, and only while that key hasn't moved on. Its box is
         // sealed for that key's vault key: under a newer key it couldn't be opened, every later
         // save of the holder would be refused (one vault key per holder), and the holder couldn't

@@ -1436,6 +1436,12 @@ app.post('/admin/holder/move/unrestored/:seq/put-back', (req, res) => {
   const { status, ...out } = holderMove.putBackUnrestored({ seq: req.params.seq, note: req.body?.note });
   res.status(status ?? 200).json(out);
 });
+/** Registry operator only: close a kept copy that won't go back ({ note }); logged; kept 30 days. */
+app.post('/admin/holder/move/unrestored/:seq/close', (req, res) => {
+  if (!requireOperator(req, res)) return;
+  const { status, ...out } = holderMove.closeUnrestored({ seq: req.params.seq, note: req.body?.note });
+  res.status(status ?? 200).json(out);
+});
 /** Registry operator only: end a hold ({ from, note }). Holds have no end time of their own. */
 app.post('/admin/holder/move/hold/release', (req, res) => {
   if (!requireOperator(req, res)) return;
@@ -4537,7 +4543,7 @@ app.get('/.well-known/veilcore-registry', (_req, res) => {
  *   key-hold-old        a hold after a reversal has been open for over 30 days: help the holder
  *                       finish, or release it
  *   key-restore-failed  a reversal or an undo couldn't put a row back (its key was taken); the
- *                       copy is kept in holder_move_unrestored: look at it
+ *                       copy is kept in holder_move_unrestored: put it back or close it
  */
 app.get('/alerts', (_req, res) => {
   const problems = [];
