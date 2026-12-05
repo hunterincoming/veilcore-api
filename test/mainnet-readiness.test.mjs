@@ -92,6 +92,26 @@ test('veilcore-records is pinned at exactly 0.15.0 and that is what is installed
   assert.equal(JSON.parse(readFileSync(require.resolve('veilcore-records/package.json'), 'utf8')).version, '0.15.0');
 });
 
+// Railway (Railpack) takes the Node version from engines.node before .nvmrc, so a range there
+// would let it run an untested release. And a caret on compact-runtime would let a fresh
+// install move past the version the lockfile and the tests have.
+test('Node is pinned exactly, the same in engines.node and .nvmrc', () => {
+  const pkg = JSON.parse(readFileSync(here('../package.json'), 'utf8'));
+  const nvmrc = readFileSync(here('../.nvmrc'), 'utf8').trim().replace(/^v/, '');
+  assert.match(nvmrc, /^\d+\.\d+\.\d+$/);
+  assert.equal(pkg.engines.node, nvmrc);
+  const lock = JSON.parse(readFileSync(here('../package-lock.json'), 'utf8'));
+  assert.equal(lock.packages[''].engines.node, nvmrc);
+});
+
+test('compact-runtime is pinned to exactly 0.16.0, the version the lockfile has', () => {
+  const pkg = JSON.parse(readFileSync(here('../package.json'), 'utf8'));
+  const lock = JSON.parse(readFileSync(here('../package-lock.json'), 'utf8'));
+  assert.equal(pkg.dependencies['@midnight-ntwrk/compact-runtime'], '0.16.0');
+  assert.equal(lock.packages['']?.dependencies?.['@midnight-ntwrk/compact-runtime'], '0.16.0');
+  assert.equal(lock.packages['node_modules/@midnight-ntwrk/compact-runtime'].version, '0.16.0');
+});
+
 const fixture = JSON.parse(readFileSync(here('./fixtures/site-records-0.13.json'), 'utf8'));
 const sealedOnes = fixture.records.filter((r) => r.recordFingerprint);
 
