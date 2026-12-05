@@ -1095,9 +1095,10 @@ Whoever holds the old key can change keys, including someone who should have los
 
 Rows go back by each table's own key, and only the holder's own columns change. Every column of
 every such table has an owner in `holder-move-restore.js` `OWNERSHIP`, and a test checks the list
-against the schema. Another test (`test/holder-move-round8.test.mjs`) looks at every column of
-every table: one whose name looks like a holder, or that holds a key's stored form (`h1:…`), must
-be moved by a change of keys or be listed in that test with the reason it isn't. A lab's uploads
+against the schema. Another test (`test/holder-move-round8.test.mjs`) lists every table that a change of keys doesn't
+touch, with why and with each of its columns by name, so a new table or column fails until someone
+has looked at it. A column whose name looks like a holder, or that holds a key's stored form
+(`h1:…`) or a bare 64-hex value, must be moved or be listed with the reason it isn't. A lab's uploads
 (`lab_results.receiver`) follow its key, so its daily limit doesn't start again when it changes
 keys.
 
@@ -1108,17 +1109,23 @@ older snapshot that lacks a column added since leaves that column as it is now.
 
 A copy that can't go back is kept in `holder_move_unrestored`, and `/alerts` says
 `key-restore-failed`. `GET /admin/holder/move/unrestored` lists them. Once the place is free,
-`POST /admin/holder/move/unrestored/:seq/put-back { note }` puts one back, under the key in control
-now. It answers `409 still-taken` while the place is still taken. It is logged.
+`POST /admin/holder/move/unrestored/:seq/put-back { note }` puts one back, under the key it was
+kept for, only while that key hasn't moved on (its box is sealed for that key). It answers 409
+with `still-taken` (the place is still taken), `deleted` (its id was deleted for good since),
+`moved-on` (the key changed keys since) or `reversed-since` (the operator reversed it since), and
+nothing changes. It is logged. An undo is possible for 30 days after its reversal, by the clock,
+the same 30 days the reversal's reserved ids are kept.
 
 A paid plan from before the change follows the holder back. A plan bought by the key that took
 over, during the window, stays with that key and isn't handed to the holder. Cancel or refund it
-at the payment provider.
+at the payment provider. Records that key saved during the window stay counted against it, not
+against the holder's free allowance (`billing_counted`, `billing_free_corrections`).
 
 `test/holder-move-property.test.mjs` runs 2,000 seeded random sequences of 30 steps against the
 invariants (`PROPERTY_RUNS`, `PROPERTY_STEPS`, `PROPERTY_SEED`). It fails if the generator stops
 reaching any path (a restore keeping rows for others, a row that can't go back, an undo, a
-put-back and others) as often as it should.
+put-back and others) as often as it should. `node test/mutants/holder-move-mutants.mjs` breaks
+each rule on purpose and says which tests catch it (`--named` runs the named tests too).
 
 What is kept, and for how long: staged boxes 7 days; a move's snapshot (every row it moved,
 sealed rows still sealed, including a record deleted after the move) 14 days, or longer while a

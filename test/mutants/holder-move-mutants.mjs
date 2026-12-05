@@ -1,0 +1,112 @@
+// Mutants for changing keys (holder-move.js, holder-move-restore.js, server.js): each breaks one
+// rule on purpose, and a test must fail. Run from the repository root:
+//
+//   node test/mutants/holder-move-mutants.mjs            every mutant, the property test alone
+//   node test/mutants/holder-move-mutants.mjs --named    the named tests too (holder-move*.test.mjs)
+//   node test/mutants/holder-move-mutants.mjs R3 B2      only these
+//
+// Each mutant edits the files in place and puts them back afterwards, even on Ctrl-C, so run it
+// on a clean checkout. R1-R8 are the ninth review's mutants (adapted where the code they changed
+// was rewritten); B1-B13 are the builder's. A mutant whose text is no longer found is reported,
+// not skipped silently.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+import { readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+
+const ROOT = process.cwd();
+const MUTANTS = {
+  R1: ['reserved record id not checked on the dating route', [
+    ['server.js', "      if (holderMove.isReserved('records', item.id) && !holderOfId.get(item.id)) {", '      if (false) {']]],
+  R2: ['reserved licence id not checked', [
+    ['server.js', "else if (holderMove.isReserved('licenses', item.id)", "else if (false && holderMove.isReserved('licenses', item.id)"]]],
+  R3: ['put-back goes ahead after the key moved on (sealed for the old key)', [
+    ['holder-move.js', "        if (m) {\n          return { status: 409, error: 'the key it was kept for has changed keys since", "        if (false) {\n          return { status: 409, error: 'the key it was kept for has changed keys since"]]],
+  R4: ['put-back overwrites the row that has the place', [
+    ['holder-move-restore.js', "if (db.prepare(`SELECT 1 FROM ${tbl} WHERE ${whereKey(o)}`).get(...keyVals(o, row))) return { ok: false, code: 'still-taken'", "if (false) return { ok: false, code: 'still-taken'"],
+    ['holder-move-restore.js', "db.prepare(`INSERT INTO ${tbl} (${cols.join(', ')})", "db.prepare(`INSERT OR REPLACE INTO ${tbl} (${cols.join(', ')})"]]],
+  R5: ['reservation ends at once', [
+    ['holder-move.js', 'reserveId.run(tbl, String(id), now + QUARANTINE_TTL_MS)', 'reserveId.run(tbl, String(id), now)']]],
+  R6: ['deleting a licence leaves no tombstone', [
+    ['server.js', '        tombstones.markLicence(id, holder, t);', '']]],
+  R7: ['a reservation locks the rightful holder out after an undo', [
+    ['holder-move-restore.js', '      if (RESERVE_IDS_OF.includes(t)) unreserve(t, row.id);\n      const set', '      if (RESERVE_IDS_OF.includes(t)) reserve(t, row.id);\n      const set'],
+    ['server.js', "else if (holderMove.isReserved('records', item.id) && !holderOfId.get(item.id))", "else if (holderMove.isReserved('records', item.id))"]]],
+  R8: ['a tombstone kept when the restore puts its id back', [
+    ['holder-move-restore.js', 'if (o.reservesFor && (byTbl.get(o.reservesFor.table)?.has(JSON.stringify([now[o.key[0]]])) !== true))', 'if (o.reservesFor)']]],
+  B1: ['silent drop of a row that can’t go back', [
+    ['holder-move-restore.js', "        unrestored.push({ tbl: t, row, reason: 'its key is taken by another row' });\n        continue;", '        continue;']]],
+  B2: ['no overlay in the record JSON', [
+    ['holder-move-restore.js', '          next[c] = overlayJson(next[c], now[c], paths);', '          void paths;']]],
+  B3: ['kept rows left out of snapshots', [
+    ['holder-move-restore.js', '      for (const row of rowsNaming(t, o, who)) out.push({ tbl: t, row });',
+      "      for (const row of rowsNaming(t, o, who)) { if (Object.keys(o.holderCols).some((c) => typeof row[c] === 'string' && row[c] !== who) || o.actedOnByOthers?.(row, new Set([who]), holderOfRecord)) continue; out.push({ tbl: t, row }); }"]]],
+  B4: ['every column put back, whoever owns it', [
+    ['holder-move-restore.js', '          if (ours.has(owner)) {', '          if (true) {']]],
+  B5: ['an accepted royalty counted as only the proposer’s', [
+    ['holder-move-restore.js', '!!o.actedOnByOthers?.(now, mine, holderOfRecord)', 'false']]],
+  B6: ['a proof code’s first-holder row removed (KH8-1)', [
+    ['holder-move-restore.js', '          if (o.neverRemove) { keptReserved++; continue; }', '']]],
+  B7: ['a tombstone released when its id isn’t put back', [
+    ['holder-move-restore.js', '          if (o.reservesFor && (byTbl.get(o.reservesFor.table)?.has(JSON.stringify([now[o.key[0]]])) !== true)) { keptReserved++; continue; }', '']]],
+  B8: ['ids a restore removes not reserved', [
+    ['holder-move-restore.js', '      if (RESERVE_IDS_OF.includes(t)) reserve(t, row.id);', '']]],
+  B9: ['what a key bought or counted after the copy handed to the holder', [
+    ['holder-move-restore.js', '          if (had.has(nkOf(o, row))) db.prepare', '          if (true) db.prepare']]],
+  B10: ['put-back over a tombstone (KH9-3)', [
+    ['holder-move-restore.js', "    if (tomb && tableNames().has(tomb) && db.prepare(`SELECT 1 FROM ${tomb} WHERE id = ?`).get(row.id)) {", '    if (false) {']]],
+  B11: ['put-back after a reversal by the operator (KH9-6)', [
+    ['holder-move.js', '        if (m?.by_operator) {', '        if (false) {'],
+    ['holder-move.js', "        if (m) {\n          return { status: 409, error: 'the key it was kept for has changed keys since", "        if (m && !m.by_operator) {\n          return { status: 409, error: 'the key it was kept for has changed keys since"]]],
+  B12: ['an undo after 30 days, until the sweep (KH9-2)', [
+    ['holder-move.js', 'if (now - r.done_at >= QUARANTINE_TTL_MS || !db.prepare', 'if (!db.prepare']]],
+  B13: ['free-allowance counts follow every row (KH9-10)', [
+    ['holder-move-restore.js', "  billing_counted: { kind: 'follow', onlyCopiedFollow: true,", "  billing_counted: { kind: 'follow',"],
+    ['holder-move-restore.js', "  billing_free_corrections: { kind: 'follow', onlyCopiedFollow: true,", "  billing_free_corrections: { kind: 'follow',"]]],
+};
+
+const args = process.argv.slice(2);
+const named = args.includes('--named');
+const only = args.filter((a) => !a.startsWith('--'));
+const files = ['server.js', 'holder-move.js', 'holder-move-restore.js'];
+const originals = Object.fromEntries(files.map((f) => [f, readFileSync(join(ROOT, f), 'utf8')]));
+const restore = () => { for (const f of files) writeFileSync(join(ROOT, f), originals[f]); };
+process.on('SIGINT', () => { restore(); process.exit(130); });
+
+const run = (testFiles) => {
+  const r = spawnSync('node', ['--test', '--test-timeout=1800000', ...testFiles], {
+    cwd: ROOT, encoding: 'utf8', env: { ...process.env, VEILCORE_OTS: 'off' }, maxBuffer: 256 * 1024 * 1024,
+  });
+  const out = `${r.stdout}${r.stderr}`;
+  const why = /seed \d+ \(PROPERTY_SEED=\d+\): ([^\n]*)/.exec(out)?.[0] ?? /the generator no longer reaches[^\n]*/.exec(out)?.[0]
+    ?? /^not ok \d+ - ([^\n]*)/m.exec(out)?.[1] ?? '';
+  return { killed: r.status !== 0, why: why.slice(0, 160) };
+};
+
+const namedFiles = ['test/holder-move.test.mjs', 'test/holder-move-round3.test.mjs', 'test/holder-move-round4.test.mjs',
+  'test/holder-move-round5.test.mjs', 'test/holder-move-round6.test.mjs', 'test/holder-move-round7.test.mjs',
+  'test/holder-move-round8.test.mjs', 'test/holder-move-round9.test.mjs', 'test/holder-move-round9-billing.test.mjs',
+  'test/attack-holder-move.test.mjs', 'test/record-tombstones.test.mjs'];
+let survived = 0;
+try {
+  for (const [id, [name, edits]] of Object.entries(MUTANTS)) {
+    if (only.length && !only.includes(id)) continue;
+    restore();
+    let missing = '';
+    for (const [f, a, b] of edits) {
+      const s = readFileSync(join(ROOT, f), 'utf8');
+      if (s.split(a).length !== 2) { missing = `text not found once in ${f}`; break; }
+      writeFileSync(join(ROOT, f), s.replace(a, () => b));
+    }
+    if (missing) { console.log(`${id} ${name}: NOT APPLIED (${missing})`); survived++; continue; }
+    const p = run(['test/holder-move-property.test.mjs']);
+    const n = named ? run(namedFiles) : null;
+    if (!p.killed && !(n?.killed)) survived++;
+    console.log(`${id} ${name}: property ${p.killed ? `KILLED (${p.why})` : 'survived'}${n ? `; named ${n.killed ? `KILLED (${n.why})` : 'survived'}` : ''}`);
+  }
+} finally {
+  restore();
+}
+process.exitCode = survived ? 1 : 0;

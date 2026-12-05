@@ -139,8 +139,12 @@ const OWNERSHIP = {
     },
   },
   billing_grandfathered: { kind: 'follow', holderCols: { holder_key: 'holder' }, columns: { cap: 'system' } },
-  billing_counted: { kind: 'follow', holderCols: { holder_key: 'holder' }, columns: { id_digest: 'system', free: 'system' } },
-  billing_free_corrections: { kind: 'follow', holderCols: { holder_key: 'holder' }, columns: { target_digest: 'system' } },
+  // What counted against a free allowance follows only as the copy had it, like plans: records
+  // the key that took over counted during the window stay counted against that key, not the
+  // holder's (ninth review KH9-10: a leaver used up the association's free allowance with records
+  // the reversal then took away).
+  billing_counted: { kind: 'follow', onlyCopiedFollow: true, key: ['id_digest'], holderCols: { holder_key: 'holder' }, columns: { id_digest: 'system', free: 'system' } },
+  billing_free_corrections: { kind: 'follow', onlyCopiedFollow: true, key: ['target_digest'], holderCols: { holder_key: 'holder' }, columns: { target_digest: 'system' } },
   record_timestamps: {
     kind: 'follow',
     holderCols: { holder: 'holder' },
@@ -324,7 +328,7 @@ const createRestore = (db) => {
         const had = byTbl.get(t) ?? new Map();
         for (const row of db.prepare(`SELECT * FROM ${t} WHERE ${c} = ?`).all(X)) {
           before(t, row);
-          if (had.has(nkOf(o, row))) db.prepare(`UPDATE ${t} SET ${c} = ? WHERE ${whereKey(o)}`).run(Y, ...keyVals(o, row));
+          if (had.has(nkOf(o, row))) db.prepare(`UPDATE ${t} SET ${c} = ? WHERE ${c} = ? AND ${whereKey(o)}`).run(Y, X, ...keyVals(o, row));
           else keptWithKey++;
         }
       }
@@ -332,17 +336,28 @@ const createRestore = (db) => {
     return { restored, removed: plan.remove.length, keptForOthers, keptReserved, keptWithKey, unrestored };
   };
 
-  /** One copy put back as it is (an operator's put-back of a kept copy): ok, or why not. */
+  /** Tombstone tables by the table whose ids they keep deleted (record_tombstones for records). */
+  const tombstoneOf = Object.fromEntries(Object.entries(OWNERSHIP).filter(([, o]) => o.reservesFor).map(([t, o]) => [o.reservesFor.table, t]));
+  /**
+   * One copy put back as it is (an operator's put-back of a kept copy): { ok }, or why not, with a
+   * code: 'still-taken' (another row has its place), 'deleted' (its id was deleted for good since:
+   * ninth review KH9-3, a copy put back over a tombstone was refused on the holder's next save,
+   * and the site then removed it from the device), or 'failed'.
+   */
   const putBackOne = (tbl, row) => {
     const o = OWNERSHIP[tbl];
-    if (!o || o.kind === 'follow' || !row) return { ok: false, reason: 'not a table copies go back to' };
-    if (db.prepare(`SELECT 1 FROM ${tbl} WHERE ${whereKey(o)}`).get(...keyVals(o, row))) return { ok: false, reason: 'its key is still taken by another row' };
+    if (!o || o.kind === 'follow' || !row) return { ok: false, code: 'failed', reason: 'not a table copies go back to' };
+    if (db.prepare(`SELECT 1 FROM ${tbl} WHERE ${whereKey(o)}`).get(...keyVals(o, row))) return { ok: false, code: 'still-taken', reason: 'its key is still taken by another row' };
+    const tomb = tombstoneOf[tbl];
+    if (tomb && tableNames().has(tomb) && db.prepare(`SELECT 1 FROM ${tomb} WHERE id = ?`).get(row.id)) {
+      return { ok: false, code: 'deleted', reason: 'its id was deleted for good since it was kept aside' };
+    }
     const cols = columnsOf(tbl).filter((c) => row[c] !== undefined);
     try {
       db.prepare(`INSERT INTO ${tbl} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...cols.map((c) => row[c]));
       return { ok: true };
     } catch (e) {
-      return { ok: false, reason: String(e?.message ?? e).slice(0, 200) };
+      return { ok: false, code: 'failed', reason: String(e?.message ?? e).slice(0, 200) };
     }
   };
 

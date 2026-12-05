@@ -59,7 +59,7 @@
 
 const { storedHolderKey, HOLDER_KEY_COLUMNS } = require('./holder-key.js');
 const { sealedProblem, boxOf } = require('./sealed.js');
-const { createRestore, toJson, fromJson, OWNERSHIP, RESERVE_IDS_OF } = require('./holder-move-restore.js');
+const { createRestore, toJson, fromJson, RESERVE_IDS_OF } = require('./holder-move-restore.js');
 
 const HEX64 = /^[0-9a-fA-F]{64}$/;
 /** Rows one staging request may carry. A large set is sent in several. */
@@ -324,7 +324,10 @@ const createHolderMove = (db) => {
     if (newer && acknowledge !== newer.id) {
       return { status: 409, error: 'a newer reversal of the same old key is in force; name it in acknowledge if you mean to undo this older one', code: 'newer-reversal', newer: newer.id };
     }
-    if (!db.prepare('SELECT 1 FROM holder_move_before WHERE reversal_id = ? LIMIT 1').get(r.id)) {
+    // By the clock, not by the hourly sweep: the undo ends at the same instant as the ids the
+    // reversal reserved (both QUARANTINE_TTL_MS after it), so nobody can take one of them in
+    // between and then have the undo put it back over them (ninth review KH9-2).
+    if (now - r.done_at >= QUARANTINE_TTL_MS || !db.prepare('SELECT 1 FROM holder_move_before WHERE reversal_id = ? LIMIT 1').get(r.id)) {
       return { status: 409, error: 'what that reversal took is no longer kept (30 days), so it can’t be undone', code: 'too-old' };
     }
     if (wasRetired(r.from_key) || !activeHold(r.from_key, now)) {
@@ -673,24 +676,26 @@ const createHolderMove = (db) => {
       return db.transaction(() => {
         const u = db.prepare('SELECT * FROM holder_move_unrestored WHERE seq = ?').get(Number(seq));
         if (!u) return { status: 404, error: 'no copy kept aside with that number' };
-        // Under the key in control now: the one it was kept for, or where that key has moved
-        // since (a holder who finished their change of keys meanwhile). Its box stays sealed as
-        // it was, for the key it was saved under (docs/reverse-a-key-change.md).
-        let live = u.for_key;
-        for (let i = 0, seen = new Set(); i < 50 && !seen.has(live); i++) {
-          seen.add(live);
-          const m = movedTo.get(live);
-          if (!m) break;
-          live = m.to_key;
+        // Only under the key it was kept for, and only while that key hasn't moved on. Its box is
+        // sealed for that key's vault key: under a newer key it couldn't be opened, every later
+        // save of the holder would be refused (one vault key per holder), and the holder couldn't
+        // change keys again (ninth review). Nor after a reversal by the operator: then which side
+        // it belongs to is the operator's call (KH9-6). So put kept copies back before the
+        // association finishes its change of keys (docs/reverse-a-key-change.md).
+        const m = movedTo.get(u.for_key);
+        if (m?.by_operator) {
+          return { status: 409, error: 'the key it was kept for was reversed by the operator since: decide which side it belongs to', code: 'reversed-since' };
+        }
+        if (m) {
+          return { status: 409, error: 'the key it was kept for has changed keys since, and the copy is sealed for the old one: it can’t go back automatically', code: 'moved-on' };
         }
         const row = fromJson(u.row_json);
-        for (const c of Object.keys(OWNERSHIP[u.tbl]?.holderCols ?? {})) if (row && row[c] === u.for_key) row[c] = live;
         const res = restorer.putBackOne(u.tbl, row);
-        if (!res.ok) return { status: 409, error: `it still can’t go back: ${res.reason}`, code: 'still-taken' };
+        if (!res.ok) return { status: 409, error: `it still can’t go back: ${res.reason}`, code: res.code };
         db.prepare('DELETE FROM holder_move_unrestored WHERE seq = ?').run(u.seq);
         if (RESERVE_IDS_OF.includes(u.tbl) && row?.id) unreserveId.run(u.tbl, row.id);
-        log.run(now, 'unrestored-put-back', u.for_key, live, JSON.stringify({ seq: u.seq, table: u.tbl, note: note.trim() }));
-        return { putBack: true, table: u.tbl, ...(live !== u.for_key ? { underNewerKey: true } : {}) };
+        log.run(now, 'unrestored-put-back', u.for_key, u.for_key, JSON.stringify({ seq: u.seq, table: u.tbl, note: note.trim() }));
+        return { putBack: true, table: u.tbl };
       }).immediate();
     },
 

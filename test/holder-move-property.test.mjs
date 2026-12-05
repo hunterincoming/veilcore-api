@@ -28,7 +28,11 @@
 //   I7 what someone else wrote inside the holder's record (a claimant's note, $.attestation)
 //      stays as they wrote it while the record is live;
 //   I8 nothing reserved is ever taken by another key: a deleted record or licence id, the id of
-//      a row a restore removed while its copy is kept, a proof code's first holder.
+//      a row a restore removed while its copy is kept, a proof code's first holder, through a save
+//      or the dating route;
+//   I9 everything the holder in control has live has no tombstone and can be saved again (ninth
+//      review: a reservation that locked the holder out after an undo, a tombstone left on a row
+//      a restore put back).
 // No network.
 //
 // SPDX-License-Identifier: Apache-2.0
@@ -217,7 +221,7 @@ const WEIGHTS = {
   leaverEditsLicence: 1, leaverDeletesLicence: 1, leaverGrant: 1, leaverDeletesNotice: 2, leaverOffer: 1, leaverClaims: 3,
   leaverRoyalty: 1, operatorReverses: 5, assocMoves: 3, mistakenReversal: 3, repoint: 1, undoMistake: 4, releaseMistake: 2,
   offer: 2, claim: 2, arrival: 1, receipt: 1, royaltyPropose: 1, royaltyAccept: 1, paddle: 1,
-  unrelatedSaves: 1, unrelatedDeletes: 1, reuseId: 2, takeProofCode: 2, intruder: 2, putBack: 5,
+  unrelatedSaves: 1, unrelatedDeletes: 1, reuseId: 2, takeProofCode: 2, intruder: 4, putBack: 6, assocResaves: 2, assocFinishes: 3,
 };
 
 /** One run: a fresh association, a leaver who may copy its key, unrelated users, and the operator. */
@@ -240,9 +244,11 @@ const run = async (seed, steps, log = []) => {
   const leaver = { copy: null, copyVault: null, key: null, vault: null, movedFrom: null };
   let mistake = null; // { from, to, rid }: a reversal of the association's own change, to undo
   let ended = false; // the operator released a mistaken hold: the association's part is over
+  let finishing = null; // { A, av }: reversed, the association yet to finish to A
   const third = { claims: new Map(), offers: [], royalties: [], plan: null, attest: new Map() };
   const deleted = { records: new Set(), licenses: new Set() }; // ids deleted for good, by anyone
-  const intruded = new Map(); // record id -> the stored key that took it behind the registry's back
+  const deletedSinceMove = []; // [tbl, id] the association deleted under its current key
+  const intruded = new Map(); // record id -> { raw, stored }: the key that took it behind the registry's back
   let unrestoredSeen = unrestoredCount();
 
   const saveAs = async (holder, vault, rec) => {
@@ -296,7 +302,7 @@ const run = async (seed, steps, log = []) => {
       if (!assoc.inControl || !assoc.plain.size) return;
       const id = pick(rand, [...assoc.plain.keys()]);
       const d = await call('DELETE', '/api/records', assoc.key, { ids: [id] });
-      if (d.status === 200 && d.json.removed?.includes(id)) { forgetRecord(id); deleted.records.add(id); }
+      if (d.status === 200 && d.json.removed?.includes(id)) { forgetRecord(id); deleted.records.add(id); deletedSinceMove.push(['records', id]); }
     },
     assocLicence: async () => {
       if (!assoc.inControl) return;
@@ -307,7 +313,7 @@ const run = async (seed, steps, log = []) => {
       if (!assoc.inControl || !assoc.licPlain.size) return;
       const id = pick(rand, [...assoc.licPlain.keys()]);
       const d = await call('DELETE', '/api/licenses', assoc.key, { ids: [id] });
-      if (d.status === 200 && d.json.removed?.includes(id)) { assoc.licPlain.delete(id); deleted.licenses.add(id); }
+      if (d.status === 200 && d.json.removed?.includes(id)) { assoc.licPlain.delete(id); deleted.licenses.add(id); deletedSinceMove.push(['licenses', id]); }
     },
     assocGrant: async () => {
       if (!assoc.inControl || !assoc.plain.size) return;
@@ -462,14 +468,25 @@ const run = async (seed, steps, log = []) => {
       if (leaver.movedFrom !== assoc.key) { leaver.copy = null; return; }
       // Everything is back under the old key before the association finishes (I1, strong).
       allLiveUnder(assoc.key, 'after the reversal');
+      // It finishes now, or a few steps later. What couldn't go back, the operator deals with
+      // first, as the procedure says (docs/reverse-a-key-change.md), most of the time.
+      finishing = { A, av };
+      if (rev.json.notRestored && rand() < 0.8) for (let i = 0; i < 3; i++) await actions.putBack();
+      if (rand() < 0.5) await actions.assocFinishes();
+    },
+    assocFinishes: async () => {
+      if (!finishing) return;
+      const { A, av } = finishing;
       const st = await changeKeys(assoc.key, assoc.vault, A, av);
       say(`association finishes -> ${st}`);
       assert.equal(st, 200, 'the association can finish after a reversal');
+      finishing = null;
       assoc.key = A;
       assoc.vault = av;
       assoc.vaults.push(av);
       assoc.inControl = true;
       leaver.copy = null;
+      await resaveAll('after the reversal and finishing');
     },
     assocMoves: async () => {
       if (!assoc.inControl || mistake) return;
@@ -481,6 +498,7 @@ const run = async (seed, steps, log = []) => {
       say(`association moves -> ${st}`);
       if (st === 200) {
         assoc.prev = { key: from, vault: assoc.vault };
+        deletedSinceMove.length = 0;
         assoc.key = N;
         assoc.vault = nv;
         assoc.vaults.push(nv);
@@ -496,6 +514,16 @@ const run = async (seed, steps, log = []) => {
       checkUnrestored(rev.json);
       mistake = { from: assoc.prev.key, to: assoc.key, rid: reversalIdOf(assoc.prev.key) };
       assoc.inControl = false;
+      // What the association deleted under its new key stays deleted during the hold, though the
+      // restore takes the tombstone's key away (I8; ninth review: a restore released it).
+      for (const [tbl, id] of deletedSinceMove) {
+        const Z = key(rand);
+        const st = tbl === 'records'
+          ? await saveAs(Z, vaultKeyFor(Z), await makeRecord(tag, rand, { id }))
+          : await saveLicence(Z, vaultKeyFor(Z), id, 'taken');
+        if (!off.has('I8')) assert.notEqual(holderOf(tbl, id), S(Z), `I8: ${tbl} id ${id}, deleted since the change, taken during the hold (${st})`);
+        reached('reuse of an id deleted since the change, during a hold, refused');
+      }
     },
     repoint: async () => {
       if (!mistake) return;
@@ -513,6 +541,7 @@ const run = async (seed, steps, log = []) => {
       assoc.prev = { key: mistake.from, vault: assoc.prev.vault };
       mistake = null;
       allLiveUnder(assoc.key, 'after the undo');
+      await resaveAll('after the undo');
     },
     releaseMistake: async () => {
       // The operator releases the hold instead of undoing: a decision that ends the dispute, and
@@ -616,9 +645,13 @@ const run = async (seed, steps, log = []) => {
       const [tbl, id] = pick(rand, pool);
       const actor = pick(rand, [unrelated, leaver.key, key(rand)].filter(Boolean));
       const before = holderOf(tbl, id);
-      const st = tbl === 'records'
-        ? await saveAs(actor, vaultKeyFor(actor), await makeRecord(tag, rand, { id }))
-        : await saveLicence(actor, vaultKeyFor(actor), id, 'reused');
+      const viaDating = tbl === 'records' && rand() < 0.4;
+      const st = viaDating
+        ? (await call('PUT', '/api/records/dating', actor, [{ id, recordFingerprint: (await makeRecord(tag, rand)).recordFingerprint }])).status
+        : tbl === 'records'
+          ? await saveAs(actor, vaultKeyFor(actor), await makeRecord(tag, rand, { id }))
+          : await saveLicence(actor, vaultKeyFor(actor), id, 'reused');
+      if (viaDating) reached('reuse through the dating route refused');
       const after = holderOf(tbl, id);
       if (!off.has('I8')) assert.ok(after === before || after !== S(actor), `I8: ${tbl} id ${id} taken by another key (${st})`);
       reached(reserved.some(([t, i]) => t === tbl && i === id) ? 'reuse of a restore-reserved id refused' : 'reuse of a deleted id refused');
@@ -640,26 +673,63 @@ const run = async (seed, steps, log = []) => {
       const ids = assocIdsUnder(S(leaver.key)).filter((id) => !intruded.has(id));
       if (!ids.length) return;
       const id = pick(rand, ids);
-      const Z = S(key(rand));
-      db.prepare('UPDATE records SET holder_key = ? WHERE id = ?').run(Z, id);
-      intruded.set(id, Z);
+      const raw = key(rand);
+      db.prepare('UPDATE records SET holder_key = ? WHERE id = ?').run(S(raw), id);
+      intruded.set(id, { raw, stored: S(raw) });
       third.attest.delete(id);
       reached('intruder');
       say(`intruder takes ${id}`);
     },
     putBack: async () => {
-      // The operator moves the stray row aside and puts the kept copy back.
-      for (const [id, Z] of intruded) {
+      // The operator puts a kept copy back: sometimes while its place is still taken (refused,
+      // nothing changes), sometimes after the taker deleted it through the API (refused for good:
+      // the id is deleted), otherwise after moving the stray row aside by hand.
+      for (const [id, z] of intruded) {
         const seq = unrestoredSeq('records', id);
-        if (seq === undefined) continue;
-        db.prepare('DELETE FROM records WHERE id = ? AND holder_key = ?').run(id, Z);
+        if (seq === undefined || z.gone) continue;
+        const how = rand();
+        const stray = db.prepare('SELECT * FROM records WHERE id = ?').get(id);
+        if (how < 0.25 && stray) {
+          const p = await op(`/admin/holder/move/unrestored/${seq}/put-back`, { note: 'property test' });
+          assert.equal(p.status, 409, `put-back over a taken place: ${JSON.stringify(p.json)}`);
+          // Still taken (or its key moved on, or was reversed, which is checked first).
+          assert.ok(['still-taken', 'moved-on', 'reversed-since'].includes(p.json.code), p.json.code);
+          assert.deepEqual(db.prepare('SELECT * FROM records WHERE id = ?').get(id), stray, 'put-back changed the row that has the place');
+          if (p.json.code !== 'still-taken') z.gone = true;
+          reached(p.json.code === 'still-taken' ? 'put-back refused while taken' : `put-back refused: ${p.json.code}`);
+          return;
+        }
+        if (how < 0.45 && stray?.holder_key === z.stored) {
+          const d = await call('DELETE', '/api/records', z.raw, { ids: [id] });
+          assert.equal(d.status, 200);
+          const p = await op(`/admin/holder/move/unrestored/${seq}/put-back`, { note: 'property test' });
+          assert.equal(p.status, 409, `put-back over a deleted id: ${JSON.stringify(p.json)}`);
+          // Deleted since (or its key moved on, or was reversed, which is checked first).
+          assert.ok(['deleted', 'moved-on', 'reversed-since'].includes(p.json.code), p.json.code);
+          assert.equal(holderOf('records', id), undefined);
+          z.gone = true; // kept aside for good: the operator decides by hand
+          reached(`put-back refused: ${p.json.code === 'deleted' ? 'deleted since' : p.json.code}`);
+          return;
+        }
+        db.prepare('DELETE FROM records WHERE id = ? AND holder_key = ?').run(id, z.stored);
         const p = await op(`/admin/holder/move/unrestored/${seq}/put-back`, { note: 'property test' });
+        if (p.status === 409 && (p.json.code === 'reversed-since' || p.json.code === 'moved-on')) {
+          // Kept aside for good: the key it was for moved on (sealed for it), or was reversed.
+          assert.equal(holderOf('records', id), undefined);
+          z.gone = true;
+          reached(`put-back refused: ${p.json.code}`);
+          return;
+        }
         assert.equal(p.status, 200, `the kept copy of ${id} goes back once its id is free: ${JSON.stringify(p.json)}`);
         unrestoredSeen--;
         intruded.delete(id);
         reached('put-back');
         return;
       }
+    },
+    assocResaves: async () => {
+      if (!assoc.inControl) return;
+      await resaveAll('when the holder saves again');
     },
   };
   const names = Object.keys(actions);
@@ -691,6 +761,22 @@ const run = async (seed, steps, log = []) => {
     }
   };
 
+  /** I9: everything the holder in control has live can be saved again: no tombstone, nothing refused. */
+  const resaveAll = async (when) => {
+    if (off.has('I9')) return;
+    for (const [tbl, ids] of [['records', assoc.plain.keys()], ['licenses', assoc.licPlain.keys()]]) {
+      const cur = await call('GET', `/api/${tbl}`, assoc.key);
+      assert.equal(cur.status, 200, `I9: can't read ${tbl} ${when}`);
+      const mine = new Set([...ids].filter((id) => holderOf(tbl, id) === S(assoc.key)));
+      if (!mine.size) continue;
+      const r = await call('PUT', `/api/${tbl}`, assoc.key, cur.json);
+      assert.equal(r.status, 200, `I9: ${tbl} can't be saved again ${when}: ${JSON.stringify(r.json)}`);
+      const refused = (r.json.rejected ?? []).filter((x) => mine.has(x.id));
+      assert.deepEqual(refused, [], `I9: the holder's own ${tbl} refused ${when}: ${JSON.stringify(refused)}`);
+    }
+    reached('holder saves everything again');
+  };
+
   const invariants = () => {
     // I1: nothing the holder saved is lost.
     for (const [tbl, ids] of [['records', assoc.plain.keys()], ['licenses', assoc.licPlain.keys()]]) {
@@ -700,6 +786,15 @@ const run = async (seed, steps, log = []) => {
       }
     }
     if (assoc.inControl) allLiveUnder(assoc.key, 'while it is in control');
+    // I9 (the cheap part, every step): nothing the holder in control has live is tombstoned.
+    if (assoc.inControl && !off.has('I9')) {
+      for (const [tbl, tomb, ids] of [['records', 'record_tombstones', assoc.plain.keys()], ['licenses', 'license_tombstones', assoc.licPlain.keys()]]) {
+        for (const id of ids) {
+          if (holderOf(tbl, id) !== S(assoc.key)) continue;
+          assert.ok(!db.prepare(`SELECT 1 FROM ${tomb} WHERE id = ?`).get(id), `I9: the holder's live ${tbl} ${id} has a tombstone`);
+        }
+      }
+    }
     // I6: as the holder saved it, while it is in control.
     if (assoc.inControl && !off.has('I6')) {
       for (const [id, p] of assoc.plain) {
@@ -820,40 +915,46 @@ for (const seed of FAILED_ONCE) test(`property seed ${seed}`, () => runSeed(seed
 
 /**
  * How often, at least, each path is reached per 1000 runs. Each is about a third of what the
- * generator reached on 4 Dec 2026 (the sweep prints the counts), so a change that stops it
+ * generator reached on 4 Dec 2026, ninth review (the sweep prints the counts), so a change that stops it
  * reaching a path fails.
  */
 const REACH_PER_1000 = {
-  'a claimant’s note through a restore': 11,
-  'claim': 55,
-  'grant': 230,
-  'intruder': 26,
-  'leaver changes sharing': 11,
-  'leaver claims a delivery': 6,
-  'leaver deletes a licence': 13,
-  'leaver deletes a notice': 4,
-  'leaver edits a licence': 10,
-  'leaver edits a record': 23,
-  'leaver moves': 118,
-  'leaver offers a delivery': 13,
-  'mistaken reversal': 118,
-  'notice': 222,
-  'plan bought by the leaver': 8,
-  'proof code take refused during a hold': 24,
-  'proof code take refused': 256,
-  'put-back': 3,
-  'receipt': 9,
-  'release': 10,
-  'restore': 229,
-  'restore: couldn’t put a row back': 10,
-  'restore: kept a reserved row': 25,
-  'restore: kept for others': 15,
+  'a claimant’s note through a restore': 6,
+  'claim': 48,
+  'grant': 203,
+  'holder saves everything again': 265,
+  'intruder': 40,
+  'leaver changes sharing': 10,
+  'leaver claims a delivery': 3,
+  'leaver deletes a licence': 6,
+  'leaver deletes a notice': 5,
+  'leaver edits a licence': 11,
+  'leaver edits a record': 19,
+  'leaver moves': 103,
+  'leaver offers a delivery': 9,
+  'mistaken reversal': 104,
+  'notice': 200,
+  'plan bought by the leaver': 6,
+  'proof code take refused during a hold': 20,
+  'proof code take refused': 229,
+  'put-back refused while taken': 4,
+  'put-back refused: deleted since': 2,
+  'put-back refused: moved-on': 1,
+  'put-back': 11,
+  'receipt': 8,
+  'release': 13,
+  'restore': 192,
+  'restore: couldn’t put a row back': 15,
+  'restore: kept a reserved row': 19,
+  'restore: kept for others': 9,
   'restore: left a plan with the key that bought it': 11,
-  'restore: removed rows': 92,
-  'reuse of a deleted id refused': 73,
-  'reuse of a restore-reserved id refused': 5,
-  'reversal of a leaver': 64,
-  'undo': 46,
+  'restore: removed rows': 77,
+  'reuse of a deleted id refused': 58,
+  'reuse of an id deleted since the change, during a hold, refused': 16,
+  'reuse of a restore-reserved id refused': 3,
+  'reuse through the dating route refused': 10,
+  'reversal of a leaver': 55,
+  'undo': 33,
 };
 
 const only = process.env.PROPERTY_SEED;
