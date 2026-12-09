@@ -19,7 +19,8 @@ nobody can delete them early, and whoever has the private key can open them. Unt
 is gone, "VeilCore can't read your records" is not true of those backups.
 
 The fix: make a new key, send new backups to it, check one, then destroy the old private
-key. The old backups stay in the bucket until their lock runs out, but nobody can open them.
+key. The old backups stay in the bucket until the lifecycle rule removes them, about
+181 days after upload, but nobody can open them.
 
 **Rules while doing this.**
 
