@@ -240,6 +240,11 @@ const createHolderMove = (db) => {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('holder_move_unrestored') WHERE name = 'closed_at'").get()) {
     db.exec('ALTER TABLE holder_move_unrestored ADD COLUMN closed_at INTEGER');
   }
+  // What a restore still owes on a reserved id (its own 30 days), kept apart from an open kept
+  // copy's hold on the same id, so ending the one never ends the other (9 Dec 2026).
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('holder_move_reserved') WHERE name = 'owed'").get()) {
+    db.exec('ALTER TABLE holder_move_reserved ADD COLUMN owed INTEGER');
+  }
   const tableNames = () => new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => t.name));
   const hasColumn = (t, c) => !!db.prepare(`SELECT 1 FROM pragma_table_info('${t}') WHERE name = ?`).get(c);
   /** The move columns of tables that exist now (modules made later are looked up again on a move). */
@@ -285,13 +290,26 @@ const createHolderMove = (db) => {
   const dropClosedCopies = db.prepare('DELETE FROM holder_move_unrestored WHERE closed_at IS NOT NULL AND closed_at < ?');
   // A reservation is only ever lengthened, never shortened (eleventh review KH11-3: a later
   // restore's 30 days replaced an open kept copy's reservation).
-  const reserveId = db.prepare(`INSERT INTO holder_move_reserved (tbl, id, until) VALUES (?,?,?)
-    ON CONFLICT(tbl, id) DO UPDATE SET until = MAX(until, excluded.until)`);
+  // `owed` is the latest end date a restore set (never an open copy's hold, which has none).
+  const reserveStmt = db.prepare(`INSERT INTO holder_move_reserved (tbl, id, until, owed) VALUES (?,?,?,?)
+    ON CONFLICT(tbl, id) DO UPDATE SET until = MAX(until, excluded.until), owed = MAX(IFNULL(owed, 0), IFNULL(excluded.owed, 0))`);
+  const reserveId = { run: (tbl, id, until) => reserveStmt.run(tbl, id, until, until === WHILE_OPEN ? null : until) };
   // Never while an open kept copy of that id still needs it (KH11-3: a restore that put the
   // occupier's row back dropped it, and a stranger then took the id).
   const unreserveStmt = db.prepare(`DELETE FROM holder_move_reserved WHERE tbl = ? AND id = ? AND NOT EXISTS (
     SELECT 1 FROM holder_move_unrestored u WHERE u.tbl = ? AND json_extract(u.row_json, '$.id') = ? AND u.closed_at IS NULL)`);
   const unreserveId = { run: (tbl, id) => unreserveStmt.run(tbl, id, tbl, id) };
+  /**
+   * An open kept copy of this id was closed or put back: its own hold ends. What a later restore
+   * still owes on the same id stays, to its own end date; another open copy's hold stays too.
+   * Before, the whole row went, and with it a later restore's 30 days.
+   */
+  const stillOwed = db.prepare(`UPDATE holder_move_reserved SET until = owed WHERE tbl = ? AND id = ? AND owed > ? AND NOT EXISTS (
+    SELECT 1 FROM holder_move_unrestored u WHERE u.tbl = ? AND json_extract(u.row_json, '$.id') = ? AND u.closed_at IS NULL)`);
+  const endOpenHold = (tbl, id, now) => {
+    if (stillOwed.run(tbl, id, now, tbl, id).changes === 0) unreserveId.run(tbl, id);
+  };
+  const closedSince = db.prepare('SELECT COUNT(*) AS n FROM holder_move_unrestored WHERE closed_at IS NOT NULL AND closed_at > ?');
   const reservedId = db.prepare('SELECT 1 FROM holder_move_reserved WHERE tbl = ? AND id = ? AND until > ?');
   const dropOldReserved = db.prepare('DELETE FROM holder_move_reserved WHERE until < ?');
   const reserving = (now) => ({
@@ -697,7 +715,7 @@ const createHolderMove = (db) => {
      * so whoever watches sees one made with a leaked operator token (eleventh review).
      */
     recentlyClosed: (now = Date.now()) =>
-      db.prepare('SELECT COUNT(*) AS n FROM holder_move_unrestored WHERE closed_at IS NOT NULL AND closed_at > ?').get(now - CLOSED_WARN_MS).n,
+      closedSince.get(now - CLOSED_WARN_MS).n,
 
     /** Whether a save of this id must be refused: a restore removed it and may put it back. */
     isReserved: (tbl, id, now = Date.now()) => typeof id === 'string' && !!reservedId.get(tbl, id, now),
@@ -724,7 +742,7 @@ const createHolderMove = (db) => {
         if (u.closed_at) return { closed: true, already: true, deleteAfter: new Date(u.closed_at + CLOSED_COPY_TTL_MS).toISOString() };
         db.prepare('UPDATE holder_move_unrestored SET closed_at = ? WHERE seq = ?').run(now, u.seq);
         const row = fromJson(u.row_json);
-        if (RESERVE_IDS_OF.includes(u.tbl) && typeof row?.id === 'string') unreserveId.run(u.tbl, row.id);
+        if (RESERVE_IDS_OF.includes(u.tbl) && typeof row?.id === 'string') endOpenHold(u.tbl, row.id, now);
         log.run(now, 'unrestored-closed', u.for_key, u.for_key, JSON.stringify({ seq: u.seq, table: u.tbl, id: row?.id ?? null, note: note.trim() }));
         return { closed: true, deleteAfter: new Date(now + CLOSED_COPY_TTL_MS).toISOString() };
       }).immediate();
@@ -758,7 +776,7 @@ const createHolderMove = (db) => {
         const res = restorer.putBackOne(u.tbl, row);
         if (!res.ok) return { status: 409, error: `it still can’t go back: ${res.reason}`, code: res.code };
         db.prepare('DELETE FROM holder_move_unrestored WHERE seq = ?').run(u.seq);
-        if (RESERVE_IDS_OF.includes(u.tbl) && row?.id) unreserveId.run(u.tbl, row.id);
+        if (RESERVE_IDS_OF.includes(u.tbl) && row?.id) endOpenHold(u.tbl, row.id, now);
         log.run(now, 'unrestored-put-back', u.for_key, u.for_key, JSON.stringify({ seq: u.seq, table: u.tbl, id: row?.id ?? null, note: note.trim() }));
         return { putBack: true, table: u.tbl };
       }).immediate();
