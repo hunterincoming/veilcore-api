@@ -762,6 +762,7 @@ const run = async (seed, steps, log = []) => {
           assert.equal(closesLogged(), logged + 1, 'a close is logged once');
           // Its own hold is over; only a later restore's dated reservation may remain on the id.
           assert.notEqual(reservedOf('records', id), Number.MAX_SAFE_INTEGER, 'a closed copy’s id is free again');
+          assert.ok((reservedOf('records', id) ?? 0) <= Date.now() + 30 * 86_400_000, 'what is left reserved ends within 30 days');
           assert.equal((await op(`/admin/holder/move/unrestored/${seq}/close`, { note: 'again' })).json.already, true);
           assert.equal(closesLogged(), logged + 1, 'a second close isn’t logged again');
           // A closed copy never goes back.
@@ -813,6 +814,7 @@ const run = async (seed, steps, log = []) => {
         assert.equal(holderOf('records', id), forKey, 'a kept copy goes back under the key it was kept for');
         assert.equal(unrestoredSeq('records', id), undefined, 'a copy put back is no longer kept');
         assert.notEqual(reservedOf('records', id), Number.MAX_SAFE_INTEGER, 'a copy put back no longer holds its id');
+        assert.ok((reservedOf('records', id) ?? 0) <= Date.now() + 30 * 86_400_000, 'what is left reserved ends within 30 days');
         unrestoredSeen--;
         intruded.delete(id);
         reached(z.undo ? 'put-back of an undo’s copy, under a live key' : 'put-back');
