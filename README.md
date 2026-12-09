@@ -1179,7 +1179,8 @@ kept for (its box is sealed for that key). It answers 409 with `still-taken` (th
 taken), `deleted` (its id was deleted for good since), `reversed-since` (the operator reversed that
 key since), `moved-on` or `closed`, and nothing changes. `POST
 /admin/holder/move/unrestored/:seq/close { note }` closes one that won't go back: it leaves
-`/alerts` (which warns `key-copy-closed`, not red, for 24 hours), its id is free again to anyone
+`/alerts` (which warns `key-copy-closed`, not red, for 24 hours), its id is free again to anyone,
+unless a later restore still has it reserved; then it is free at that reservation's end date
 (the record is re-made as a new record with a new id), and it is deleted 30 days later. Both are
 logged with the record's id. A hold can't be released while a copy is kept for its key (`409
 kept-copies`), and a later restore never drops or shortens an open copy's reservation. While a copy is

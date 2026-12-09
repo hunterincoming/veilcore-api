@@ -732,7 +732,9 @@ const createHolderMove = (db) => {
     /**
      * Operator: close a kept copy that can't or won't go back (deleted since, moved on, reversed
      * since, or decided otherwise), with a note; logged. It leaves /alerts, no longer holds its key
-     * or its id, and is kept 30 more days (CLOSED_COPY_TTL_MS) before the sweep deletes it.
+     * or its id, and is kept 30 more days (CLOSED_COPY_TTL_MS) before the sweep deletes it. Its id
+     * is free again unless a later restore still has it reserved; then it is free at that
+     * reservation's end date.
      */
     closeUnrestored({ seq, note } = {}, now = Date.now()) {
       if (typeof note !== 'string' || !note.trim() || note.length > 500) return { status: 400, error: 'note is required, at most 500 characters' };
