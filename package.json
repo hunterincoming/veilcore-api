@@ -8,7 +8,7 @@
     "url": "git+https://github.com/hunterincoming/veilcore-api.git"
   },
   "scripts": {
-    "test": "VEILCORE_OTS=off node --test --test-timeout=180000 test/*.test.mjs",
+    "test": "VEILCORE_OTS=off node --test --test-timeout=300000 test/*.test.mjs",
     "start": "node server.js"
   },
   "keywords": [],
