@@ -191,8 +191,11 @@ kept in `holder_move_unrestored`, the answer counts it under `notRestored`, and 
    - `409 closed`: the copy was closed.
 4. Or close it: `POST /admin/holder/move/unrestored/:seq/close { note }`, when it can't or
    shouldn't go back. It is logged with the record's id (so is a put-back); it leaves `/alerts`,
-   which shows `key-copy-closed` as a warning (not red) for 24 hours, so a close made with a leaked
-   token doesn't go unseen; its id is free again, to anyone; the key it was kept for can change
+   which lists `key-copy-closed` under `warnings` for 24 hours. That answer is still 200, so a
+   monitor that alarms only on the status won't show it: it is seen only by someone who reads
+   `/alerts`, or by a keyword monitor on its body for `key-copy-closed` (README, "Off-site
+   backups", the monitor paragraph). Set that monitor up, so a close made with a leaked token is
+   noticed. Its id is free again, to anyone; the key it was kept for can change
    keys again; and the copy is kept 30 more days, then the hourly sweep deletes it.
 
 **If a holder tells you its key is stolen while a copy is kept for that key, close the copy at

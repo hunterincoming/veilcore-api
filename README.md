@@ -119,8 +119,8 @@ At every start the service logs `WARNING: no Railway volume is mounted ...` (or
 
 ### Off-site backups
 
-A volume keeps the data across deploys, but it is still one copy, and Railway deletes a
-volume's own backups with the volume. So once a day (`backup.mjs`) the registry:
+A volume keeps the data across deploys, but it is still one copy. There are no Railway volume
+backups of it. So once a day (`backup.mjs`) the registry:
 
 1. takes a consistent copy of the whole database in memory (no plain copy is written to
    disk), and checks it opens, passes SQLite's integrity check and has a `records` table;
@@ -160,6 +160,25 @@ fifth free, or under twice the database, the room a backup needs). Nothing else:
 names or counts. In UptimeRobot: a plain HTTP(s) monitor on `https://<registry>/alerts`;
 it alarms on anything but 200. The same contract as the sponsor's `/sponsor/alerts`.
 
+**A second monitor, for warnings.** `/alerts` can also carry `warnings`, which leave the answer
+at 200: today only `key-copy-closed`, for 24 hours after the operator closes a kept copy
+(`docs/reverse-a-key-change.md`). The status monitor above never alarms on it. To be told, add a
+keyword monitor beside it: in UptimeRobot, a Keyword monitor on the same
+`https://<registry>/alerts`, keyword `key-copy-closed`, alert when the keyword **exists**. Without
+it, a close is seen only by someone who opens `/alerts` or reads the log
+(`GET /admin/holder/move/log`).
+
+**Where it runs and how long copies last** (as set on the live dashboards, checked 9 Dec 2026):
+
+- The Railway services run in US West (California).
+- Off-site backups go to Backblaze B2, region `us-east-005`.
+- Object Lock on the bucket: 30 days. No key can delete or overwrite a copy in that time.
+- Lifecycle rule on the bucket: hide a file 180 days after upload, delete it 1 day after hiding.
+  So each backup, and each lab report's copy in the bucket, is removed about 181 days after it
+  was uploaded. 180 was chosen so a lab report's bucket copy lasts as long as the registry keeps
+  the file.
+- Only the maintainer has logins to Railway and Backblaze.
+
 **Knowing it stopped.** A backup that quietly stopped is the usual way backups fail.
 `GET /admin/backup` has `overdue: true` once two periods pass with no success. Better:
 set `BACKUP_PING_URL` to a check on a monitor such as healthchecks.io (free), with a
@@ -176,9 +195,8 @@ an email.
 2. Backblaze B2: a **private** bucket with **Object Lock on** and a default retention
    (compliance mode, 30 days): no key, ours or a thief's, can delete or overwrite a backup
    for 30 days. Then an application key for that bucket only, write-only. The key cannot
-   delete, so old backups are removed by a lifecycle rule on the bucket (e.g. hide after
-   90 days, delete 1 day after hiding); without one they simply pile up, which at a few
-   megabytes a day costs nothing for years.
+   delete, so old backups are removed by a lifecycle rule on the bucket: hide after 180
+   days, delete 1 day after hiding (the live setting; see above).
 3. Railway variables: the five `BACKUP_*` settings (endpoint as on the bucket page,
    `https://s3.<region>.backblazeb2.com`). Deploy.
 4. Check: `POST /admin/backup` with `x-operator-token` makes one now and answers with its
@@ -235,7 +253,8 @@ database):
 
 **Deletions and backups.** A record a holder deletes is zeroed in the live file
 (`secure_delete`), but stays in the backups taken before, and cannot be removed from them
-until their lock runs out (30 days) and the lifecycle rule removes them. The copies are
+until the lifecycle rule removes them, about 181 days after each was uploaded (the lock
+alone is 30 days). The copies are
 encrypted to a key the server does not hold, but the operator holds it. The same goes for
 what the purge removes (below): backups taken before it still hold every record in plain
 text, readable with the operator's key. `docs/rotate-backup-key.md` is the runbook that
@@ -279,8 +298,8 @@ The code before it (commits up to `cfb2ee9`) compares holder keys in plain text,
 save of an existing record is refused as "belongs to another holder". Nothing is lost,
 but the app looks empty. So:
 
-1. **Before merging**, take a backup of the database (Railway volume backup, or copy
-   `DB_PATH` off the container).
+1. **Before merging**, take a backup of the database (`POST /admin/backup` with the operator token;
+   there are no Railway volume backups), or copy `DB_PATH` off the container.
 2. **Prefer rolling forward**: fix and redeploy rather than redeploying the old commit.
 3. If you must roll back, keep it short, then redeploy this version. Everything the old
    code wrote in between is picked up: plain-text keys are converted (at start, every 10
