@@ -372,3 +372,43 @@ test('KH11-3: a later restore that removes the row in a kept copy’s place neve
   assert.equal(y.json.rejected?.[0]?.code, 'reserved', JSON.stringify(y.json));
   assert.equal((await op(`/admin/holder/move/unrestored/${seq}/put-back`, { note: 'x' })).status, 200);
 });
+
+// Follow-up (9 Dec 2026): ending an open copy's hold never ends another reservation still owed on
+// the same id. A later restore that removed the row in the copy's place reserved that id for 30
+// days (the row's own copy is kept that long, and an undo may put it back); closing the kept copy,
+// or putting it back, used to delete that reservation with the copy's own.
+for (const how of ['close', 'put-back']) {
+  test(`ending a kept copy’s hold (${how}) leaves a later restore’s 30-day reservation on the same id in place`, async () => {
+    await closeAll();
+    const { holder: Z, vault: zv } = await holderWith(1, `K13-${how}-z`);
+    const Z2 = key();
+    await move(Z, zv, Z2);
+    const { holder: K, vault: kv, records } = await holderWith(2, `K13-${how}-k`);
+    await move(K, kv, key());
+    const id = records[0].id;
+    db.prepare('UPDATE records SET holder_key = ? WHERE id = ?').run(S(Z2), id);
+    assert.deepEqual((await reverse({ from: S(K), allowTo: S(key()) })).json.notRestored, { records: 1 });
+    const seq = db.prepare("SELECT seq FROM holder_move_unrestored WHERE json_extract(row_json, '$.id') = ? AND closed_at IS NULL").get(id).seq;
+    // Z's own change is reversed: the row Z2 put in the place is set aside, its id reserved 30 days.
+    const t0 = Date.now();
+    assert.equal((await at(t0, () => reverse({ from: S(Z), allowTo: S(key()) }))).status, 200);
+    assert.equal(holderOf('records', id), undefined);
+    assert.equal(reservedRow('records', id).until, Number.MAX_SAFE_INTEGER);
+    assert.equal((await op(`/admin/holder/move/unrestored/${seq}/${how}`, { note: 'x' })).status, 200);
+    // The copy's own hold is over; the later restore's 30 days are still owed, to the millisecond.
+    assert.equal(reservedRow('records', id).until, t0 + 30 * DAY);
+    if (how === 'close') {
+      const Y = key();
+      const save = async () => saveRec(Y, vaultKeyFor(Y), { ...(await makeRecord(`K13-${how}-y`)), id });
+      assert.equal((await at(t0 + 29 * DAY, save)).json.rejected?.[0]?.code, 'reserved');
+      assert.equal((await at(t0 + 30 * DAY + 1, save)).json.count, 1);
+    }
+  });
+}
+
+test('closing a kept copy with nothing else owed on its id frees the id at once, as before', async () => {
+  await closeAll();
+  const { rec, seq } = await unrestoredFor('K13-free');
+  assert.equal((await op(`/admin/holder/move/unrestored/${seq}/close`, { note: 'x' })).status, 200);
+  assert.equal(reservedRow('records', rec.id), undefined);
+});

@@ -478,7 +478,7 @@ const NOT_MOVED_TABLES = {
   holder_move_holds: { why: 'the change of keys’ own bookkeeping', columns: ['from_key', 'allow_to', 'until', 'since'] },
   holder_move_log: { why: 'the change of keys’ own bookkeeping', columns: ['seq', 'at', 'action', 'from_key', 'to_key', 'note'] },
   holder_move_quarantine: { why: 'the change of keys’ own bookkeeping', columns: ['seq', 'reversal_id', 'from_key', 'tbl', 'row_json', 'at'] },
-  holder_move_reserved: { why: 'the change of keys’ own bookkeeping', columns: ['tbl', 'id', 'until'] },
+  holder_move_reserved: { why: 'the change of keys’ own bookkeeping', columns: ['tbl', 'id', 'until', 'owed'] },
   holder_move_reversals: { why: 'the change of keys’ own bookkeeping', columns: ['id', 'from_key', 'to_key', 'allow_to', 'hold_hours', 'note', 'requested_at', 'state', 'done_at'] },
   holder_move_rows: { why: 'the change of keys’ own bookkeeping', columns: ['from_key', 'to_key', 'kind', 'id', 'was_iv', 'sealed', 'staged_at'] },
   holder_move_snapshot: { why: 'the change of keys’ own bookkeeping', columns: ['seq', 'from_key', 'tbl', 'row_json', 'taken_at'] },

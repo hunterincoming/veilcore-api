@@ -19,7 +19,8 @@ nobody can delete them early, and whoever has the private key can open them. Unt
 is gone, "VeilCore can't read your records" is not true of those backups.
 
 The fix: make a new key, send new backups to it, check one, then destroy the old private
-key. The old backups stay in the bucket until their lock runs out, but nobody can open them.
+key. The old backups stay in the bucket until the lifecycle rule removes them, about
+181 days after upload, but nobody can open them.
 
 **Rules while doing this.**
 
@@ -275,14 +276,11 @@ already copied a backup file and waits for X25519 to be broken. What helps is th
 files no longer exist. Nothing in the registry deletes backups: its bucket key can only write.
 Old files go only by the bucket's lifecycle rule or by hand.
 
-1. **The lifecycle rule.** Backblaze, Buckets, the registry bucket, Lifecycle Settings. If it
-   says "Keep all versions of the file" there is no rule, and every backup since the start is
-   still there. Set a custom rule:
-   - file name prefix `veilcore-registry/mainnet/2` (the database backups: their names start
-     with the year): days till hide 90, days till delete 1;
-   - file name prefix `veilcore-registry/mainnet/lab-results/` (the lab files, sent once
-     each, kept 180 days at the registry): days till hide 190, days till delete 1;
-   - the same two for each other network folder in the bucket (e.g. `preprod`).
+1. **The lifecycle rule.** Backblaze, Buckets, the registry bucket, Lifecycle Settings. As set
+   on the live bucket (checked 9 Dec 2026): hide after 180 days, delete 1 day after hiding, so
+   each backup and each lab file's copy goes about 181 days after upload (README, "Off-site
+   backups"). If it ever says "Keep all versions of the file", there is no rule: set that one
+   again.
 2. **Find what is old.** In the bucket's file browser, open `veilcore-registry/mainnet/`.
    Backups from before 16 Oct 2026 have no `key-` part in their name. Backups from before the
    purge (README, "The purge") hold every record in plain text. List them, by name and date.

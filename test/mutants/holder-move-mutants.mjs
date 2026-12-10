@@ -7,7 +7,7 @@
 //
 // Each mutant edits the files in place and puts them back afterwards, even on Ctrl-C, so run it
 // on a clean checkout. R1-R8 are the ninth review's mutants, K1-K9 the tenth's and V1-V11 the
-// eleventh's (adapted where the code they changed was rewritten); B1-B22 are the builder's. A mutant whose text is no longer found is reported,
+// eleventh's (adapted where the code they changed was rewritten); B1-B23 are the builder's. A mutant whose text is no longer found is reported,
 // not skipped silently.
 //
 // SPDX-License-Identifier: Apache-2.0
@@ -56,7 +56,7 @@ const MUTANTS = {
   K9: ['deleted-licence tombstones no longer move with the key', [
     ['holder-move.js', "  ['license_tombstones', 'holder_key'],\n", '']]],
   V1: ['close leaves the id reserved for good', [
-    ['holder-move.js', "        if (RESERVE_IDS_OF.includes(u.tbl) && typeof row?.id === 'string') unreserveId.run(u.tbl, row.id);\n        log.run(now, 'unrestored-closed'", "        log.run(now, 'unrestored-closed'"]]],
+    ['holder-move.js', "        if (RESERVE_IDS_OF.includes(u.tbl) && typeof row?.id === 'string') endOpenHold(u.tbl, row.id, now);\n        log.run(now, 'unrestored-closed'", "        log.run(now, 'unrestored-closed'"]]],
   V2: ['close deletes the copy at once (no 30 days)', [
     ['holder-move.js', "db.prepare('UPDATE holder_move_unrestored SET closed_at = ? WHERE seq = ?').run(now, u.seq);", "db.prepare('DELETE FROM holder_move_unrestored WHERE seq = ? OR ? = 0').run(u.seq, now);"]]],
   V3: ['close not logged', [
@@ -76,7 +76,7 @@ const MUTANTS = {
   V10: ['the wait looks at the new key, not the old one', [
     ['holder-move.js', '        const kept = openKeptFor.get(from).n;\n        if (kept > 0) {', '        const kept = openKeptFor.get(to).n;\n        if (kept > 0) {']]],
   V11: ['put-back leaves the id reserved', [
-    ['holder-move.js', "        if (RESERVE_IDS_OF.includes(u.tbl) && row?.id) unreserveId.run(u.tbl, row.id);\n        log.run(now, 'unrestored-put-back'", "        log.run(now, 'unrestored-put-back'"]]],
+    ['holder-move.js', "        if (RESERVE_IDS_OF.includes(u.tbl) && row?.id) endOpenHold(u.tbl, row.id, now);\n        log.run(now, 'unrestored-put-back'", "        log.run(now, 'unrestored-put-back'"]]],
   B1: ['silent drop of a row that can’t go back', [
     ['holder-move-restore.js', "        unrestored.push({ tbl: t, row, reason: 'its key is taken by another row' });\n        continue;", '        continue;']]],
   B2: ['no overlay in the record JSON', [
@@ -125,6 +125,8 @@ const MUTANTS = {
     ['server.js', "  if (holderMove.recentlyClosed() > 0) warnings.push('key-copy-closed');", '']]],
   B22: ['the close log lacks the record id', [
     ['holder-move.js', "JSON.stringify({ seq: u.seq, table: u.tbl, id: row?.id ?? null, note: note.trim() }));\n        return { closed: true,", "JSON.stringify({ seq: u.seq, table: u.tbl, note: note.trim() }));\n        return { closed: true,"]]],
+  B23: ['closing or putting back a kept copy drops a later restore’s reservation on the same id', [
+    ['holder-move.js', '    if (stillOwed.run(tbl, id, now, tbl, id).changes === 0) unreserveId.run(tbl, id);', '    unreserveId.run(tbl, id); void stillOwed; void now;']]],
 };
 
 const args = process.argv.slice(2);
