@@ -941,10 +941,11 @@ const featuresServed = () => [
   // the reveal and the activation take that step token, never the link's. A site that sends it
   // needs a registry that keeps it: an older one ignores it and keeps taking the link's token.
   ...(licenseInvites ? ['invite-step-token-v1'] : []),
-  // POST /prove-requests/:id/close, and `closeTokenHash` on asking (18 Dec 2026): the checker
-  // closes its request once an answer passes its own check. An older registry ignores the hash
-  // and has no close route.
-  ...(proveRequests ? ['prove-close-v1'] : []),
+  // POST /prove-requests/:id/close and /refuse, and `closeTokenHash` on asking (18 Dec 2026): the
+  // checker closes its request once an answer passes its own check. An older registry ignores
+  // the hash and has no close route. Listed always, like the tombstones: part of this build, and
+  // the prove routes answer 503 until their module has loaded (keyed on it, /health was racy).
+  'prove-close-v1',
   ...(deals ? ['deals-v1'] : []),
   ...(paymentReceipts ? ['payment-receipts-v1'] : []),
   ...(passkeyVault ? ['passkey-vault-v1'] : []),
