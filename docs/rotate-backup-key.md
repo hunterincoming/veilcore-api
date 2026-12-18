@@ -213,6 +213,11 @@ pbcopy < /dev/null      # clear the clipboard: the token was on it
 
 Only after step 5 passed.
 
+The deletions the registry sends to the bucket (`deletions/`, README "Deletions and backups")
+are sealed to the key of their day too. A restore needs only those sent after the backup it
+restores, so once a backup sealed to the new key exists, the old key isn't needed for them: a
+batch sent before that backup that no longer opens is skipped, not an error.
+
 **Moving from an X25519 key to a post-quantum one:** the old key is then the only way into the
 last 30 days of restore points. Keep it until those old backups are deleted (section 9,
 step 4, 30 days on), then do this section. The exception: if the old key is the one from

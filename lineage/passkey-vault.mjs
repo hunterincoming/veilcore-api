@@ -55,7 +55,7 @@ const sameHash = (a, b) => {
   return x.length === 32 && y.length === 32 && timingSafeEqual(x, y);
 };
 
-export const createPasskeyVault = (db, { now = () => Date.now(), limits = {} } = {}) => {
+export const createPasskeyVault = (db, { now = () => Date.now(), limits = {}, deletions } = {}) => {
   const L = { ...VAULT_LIMITS, ...limits };
   db.exec(`
     CREATE TABLE IF NOT EXISTS passkey_vaults (
@@ -148,7 +148,11 @@ export const createPasskeyVault = (db, { now = () => Date.now(), limits = {} } =
     remove(id, token) {
       const a = auth(id, token);
       if (a.error) return a;
-      st('DELETE FROM passkey_vaults WHERE vault_id = ?').run(id);
+      db.transaction(() => {
+        st('DELETE FROM passkey_vaults WHERE vault_id = ?').run(id);
+        // Deleted again if a restored backup brings it back (deletion-log.js).
+        deletions?.note('passkey-vault', { id });
+      })();
       return { deleted: true };
     },
   };

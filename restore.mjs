@@ -19,6 +19,18 @@
 // open, pass SQLite's integrity check and hold a records table. With --replace, the file
 // it replaces is kept beside it as <name>.before-restore-<time>, and a leftover journal or
 // WAL is moved aside too, so SQLite can't replay it into the restored file.
+//
+// Deletions (deletion-log.js). A backup is up to a day old; whatever people deleted after it
+// was taken must not come back with it. So, before the restored file is put in place, this
+// copies into it every deletion it doesn't hold: from the bucket's deletions/ folder next to
+// the backup (each batch opened with AGE_IDENTITY and checked against the signing key kept in
+// the database), and from the file being replaced, when that still opens (deletions the bucket
+// hadn't received yet). The registry applies them when it starts, before it answers anything.
+// With --replace this is required: --from-bucket does it from the backup's own folder, and with
+// --file, --deletions-from <folder> names it (e.g. veilcore-registry/mainnet). Only if the
+// bucket is truly gone, --without-deletions restores without them, and says so. A batch that
+// doesn't open, or isn't signed with the database's key, stops the restore unless
+// --skip-unchecked-deletions is given (it then says how many were left out).
 // SPDX-License-Identifier: Apache-2.0
 
 import { createReadStream, createWriteStream, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
@@ -32,6 +44,20 @@ import { AwsClient } from 'aws4fetch';
 
 const require = createRequire(import.meta.url);
 const Database = require('better-sqlite3');
+const { ensureDeletionLog, entriesIn, importEntries, readBatch, signingKeyOf } = require('./deletion-log.js');
+
+/** The time in a backup's or a deletions batch's name (2026-10-10T11-40-00-000Z…), in ms; null if none. */
+export const stampOf = (name) => {
+  const m = /(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/.exec(String(name).split('/').pop() ?? '');
+  return m ? Date.parse(`${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`) : null;
+};
+
+/**
+ * Batches sent before the backup was taken hold nothing it lacks (each line is written with its
+ * delete, and sent after). Those within this much of it are still opened, in case the clocks
+ * differ; one of them that doesn't open is skipped, not an error.
+ */
+const BATCH_SLACK_MS = 60 * 60_000;
 
 const LAB_ID = /^[A-Za-z0-9_-]{8,64}$/;
 
@@ -129,9 +155,27 @@ const s3 = (env) => {
  * existing file unless `replace`), checks it, and with `labDir` brings the lab files back
  * from `<prefix>/<network>/lab-results/` next to the object. Returns what it did.
  */
-export const restore = async ({ from, to, replace = false, labDir, env = process.env, fetchImpl = fetch, log = console.log }) => {
+export const restore = async ({
+  from,
+  to,
+  replace = false,
+  labDir,
+  deletionsFrom,
+  withoutDeletions = false,
+  skipUncheckedDeletions = false,
+  env = process.env,
+  fetchImpl = fetch,
+  log = console.log,
+}) => {
   const identity = identitiesFrom(env.AGE_IDENTITY);
   if (existsSync(to) && !replace) throw new Error(`${to} exists: add --replace to put the backup in its place`);
+  // Where the deletions batches are: beside the backup, or where --deletions-from says.
+  const folder = from.object ? from.object.split('/').slice(0, -1).join('/') : deletionsFrom ? String(deletionsFrom).replace(/\/+$/, '') : null;
+  if (replace && !folder && !withoutDeletions) {
+    throw new Error(
+      'a restore into service must bring back what was deleted since the backup: use --from-bucket, or --deletions-from <bucket folder> (e.g. veilcore-registry/mainnet); --without-deletions only if the bucket is gone',
+    );
+  }
   const part = `${to}.restoring-${Date.now()}`;
   try {
     const source = from.file
@@ -139,6 +183,22 @@ export const restore = async ({ from, to, replace = false, labDir, env = process
       : await s3(env).object(from.object, fetchImpl);
     await openBackup(source, identity, part);
     const records = checkDatabase(part);
+    const dels = await carryDeletions({
+      part,
+      old: replace && existsSync(to) ? to : null,
+      folder,
+      backupAt: stampOf(from.object ?? from.file),
+      identity,
+      skipUnchecked: skipUncheckedDeletions,
+      env,
+      fetchImpl,
+    });
+    if (withoutDeletions && !folder) log('WITHOUT DELETIONS FROM THE BUCKET: anything deleted after this backup was taken, and not in the file it replaces, comes back');
+    log(
+      `deletions to apply again at start-up: ${dels.added} (${dels.fromBucket} from ${dels.batches} bucket batches, ${dels.fromOld} from the file it replaces)` +
+        (dels.unchecked ? `; ${dels.unchecked} batches LEFT OUT (did not open or not signed with this database's key)` : '') +
+        (dels.oldUnreadable ? '; the file it replaces did not open, so deletions it had not sent are not carried over' : ''),
+    );
     let keptAs;
     if (existsSync(to)) {
       keptAs = `${to}.before-restore-${new Date().toISOString().replace(/[:.]/g, '-')}`;
@@ -166,9 +226,72 @@ export const restore = async ({ from, to, replace = false, labDir, env = process
       }
       log(`lab files: ${labFiles} brought back into ${labDir}`);
     }
-    return { records, keptAs, labFiles };
+    return { records, keptAs, labFiles, deletions: dels };
   } finally {
     rmSync(part, { force: true });
+  }
+};
+
+/**
+ * Copy into the restored file (`part`) the deletions it lacks: from the file it replaces
+ * (`old`, when it opens) and from the bucket `folder`'s deletions/ batches sent since the
+ * backup was taken (`backupAt`). Each batch must open with `identity` and be signed with the
+ * signing key of the restored file or of the file it replaces; otherwise this throws, unless
+ * `skipUnchecked`. They go in marked not applied: the registry applies them when it starts.
+ */
+export const carryDeletions = async ({ part, old, folder, backupAt, identity, skipUnchecked = false, env, fetchImpl = fetch }) => {
+  const out = { added: 0, fromOld: 0, fromBucket: 0, batches: 0, unchecked: 0, oldUnreadable: false };
+  const db = new Database(part);
+  try {
+    ensureDeletionLog(db);
+    const keys = [signingKeyOf(db)].filter(Boolean);
+    if (old) {
+      try {
+        const o = new Database(old, { readonly: true, fileMustExist: true });
+        try {
+          const k = signingKeyOf(o);
+          if (k && !keys.some((x) => x.equals(k))) keys.push(k);
+          out.fromOld = importEntries(db, entriesIn(o));
+        } finally {
+          o.close();
+        }
+      } catch {
+        out.oldUnreadable = true;
+      }
+    }
+    if (folder) {
+      const bucket = s3(env);
+      const prefix = `${folder}/deletions/`;
+      const names = (await bucket.list(prefix, fetchImpl)).sort();
+      for (const name of names) {
+        const at = stampOf(name);
+        if (backupAt !== null && at !== null && at < backupAt - BATCH_SLACK_MS) continue;
+        out.batches += 1;
+        let text;
+        try {
+          const d = new Decrypter();
+          for (const one of Array.isArray(identity) ? identity : [identity]) d.addIdentity(one);
+          text = await d.decrypt(new Uint8Array(await new Response(await bucket.object(name, fetchImpl)).arrayBuffer()), 'text');
+        } catch {
+          // Sent before the backup was taken: everything in it is in the backup already, so a
+          // batch sealed to a key since destroyed (docs/rotate-backup-key.md) is not needed.
+          if (backupAt !== null && at !== null && at < backupAt) { out.batches -= 1; continue; }
+          if (skipUnchecked) { out.unchecked += 1; continue; }
+          const kid = /\.key-([0-9a-f]{12})\./.exec(name)?.[1];
+          throw new Error(`the deletions batch ${name} did not open${kid ? ` (sealed to key ${kid}: put that private key in AGE_IDENTITY too)` : ''}`);
+        }
+        const batch = keys.map((k) => readBatch(text, k)).find((b) => b.entries) ?? readBatch(text, keys[0]);
+        if (!batch.entries) {
+          if (skipUnchecked) { out.unchecked += 1; continue; }
+          throw new Error(`the deletions batch ${name} is not signed with this database's key (${batch.error}); it may not be ours. Add --skip-unchecked-deletions to restore without it`);
+        }
+        out.fromBucket += importEntries(db, batch.entries.map((e) => ({ ...e, shipped: true })));
+      }
+    }
+    out.added = out.fromOld + out.fromBucket;
+    return out;
+  } finally {
+    db.close();
   }
 };
 
@@ -184,12 +307,21 @@ const main = async () => {
   if ((!file && !object) || (file && object) || !to) {
     console.error(
       'usage: node restore.mjs (--file <backup.sqlite.gz.age> | --from-bucket <object name>) --to <db file> [--replace] [--lab-results <folder>]\n' +
+        '       [--deletions-from <bucket folder>] [--without-deletions] [--skip-unchecked-deletions]\n' +
         'The private key (AGE-SECRET-KEY-PQ-1… or AGE-SECRET-KEY-1…) is read from AGE_IDENTITY: read -s AGE_IDENTITY; export AGE_IDENTITY',
     );
     process.exit(2);
   }
   try {
-    await restore({ from: file ? { file } : { object }, to, replace: args.includes('--replace'), labDir: val('--lab-results') });
+    await restore({
+      from: file ? { file } : { object },
+      to,
+      replace: args.includes('--replace'),
+      labDir: val('--lab-results'),
+      deletionsFrom: val('--deletions-from'),
+      withoutDeletions: args.includes('--without-deletions'),
+      skipUncheckedDeletions: args.includes('--skip-unchecked-deletions'),
+    });
   } catch (e) {
     console.error(`NOT RESTORED: ${e.message}`);
     process.exit(1);

@@ -162,6 +162,15 @@ const { setupTombstones } = require('./tombstones.js');
 // worked out here from the exact deletion time; the page is told only the day (/verify/:id).
 const DELETION_ORDER_WINDOW_MS = 5 * 60_000 + 60_000;
 const tombstones = setupTombstones(db);
+// What people deleted, kept so a restored backup can't bring it back (deletion-log.js): every
+// delete below notes itself here in its own transaction, backup.mjs sends the notes off-site,
+// restore.mjs brings them back with a backup, and they are applied again before the registry
+// answers anything (the end of this file). The lab-result folder is the one lab results use.
+const { setupDeletionLog, labFileRemover } = require('./deletion-log.js');
+const LAB_RESULTS_DIR = DB_PATH === ':memory:'
+  ? null
+  : process.env.LAB_RESULTS_DIR || require('node:path').join(require('node:path').dirname(DB_PATH), 'lab-results');
+const deletions = setupDeletionLog(db, { now: () => now(), removeLabFile: labFileRemover(LAB_RESULTS_DIR) });
 /**
  * The same conversion, on a timer, without the file rebuild (round 2). Rows written in
  * plain text by older code after this one started (a deploy overlap, a rollback) are also
@@ -240,7 +249,7 @@ import('./lineage/embed.mjs')
   .finally(() => { loadsRunning--; });
 import('./lineage/routes.mjs')
   .then(async ({ createLineage }) => {
-    lineage = createLineage(db);
+    lineage = createLineage(db, { deletions });
     const { createTransfers } = await import('./lineage/transfer.mjs');
     // A claim writes a record into the claimant's set, so it meets the same ceilings a save
     // does (round 2).
@@ -274,9 +283,9 @@ import('./lineage/routes.mjs')
     const { createPaymentReceipts } = await import('./lineage/payment-receipts.mjs');
     paymentReceipts = createPaymentReceipts(db, attesters);
     const { createPasskeyVault } = await import('./lineage/passkey-vault.mjs');
-    passkeyVault = createPasskeyVault(db);
+    passkeyVault = createPasskeyVault(db, { deletions });
     const { createAccountCopies } = await import('./lineage/account-copy.mjs');
-    accountCopies = createAccountCopies(db);
+    accountCopies = createAccountCopies(db, { deletions });
     const { createProveRequests } = await import('./lineage/prove-requests.mjs');
     proveRequests = createProveRequests(db);
     const { createLabResults, folderFiles, memoryFiles } = await import('./lineage/lab-results.mjs');
@@ -295,6 +304,7 @@ import('./lineage/routes.mjs')
     // A folder that can't be made or read turns off lab results only (503), not the rest.
     try {
       labResults = createLabResults(db, {
+        deletions,
         files: resultsDir ? folderFiles(resultsDir) : memoryFiles(),
         limits: {
           ...(Number.isSafeInteger(maxTotal) && maxTotal > 0 ? { maxTotalBytes: maxTotal } : {}),
@@ -306,6 +316,15 @@ import('./lineage/routes.mjs')
       if (!resultsDir) console.log('lab result files kept in memory (DB_PATH is :memory:)');
     } catch (e) {
       console.error('lab results unavailable:', e.message);
+    }
+    // Deletions a restore brought back that failed at start-up (a table a module above makes or
+    // changes): every module has loaded now (deletion-log.js, the end of this file).
+    if (deletions.pendingCount() > 0) {
+      const again = deletions.applyPending();
+      if (again.applied) console.log(`deletions applied again after a restore: ${again.applied}`);
+      if (again.failed.length) {
+        console.error(`DELETIONS NOT APPLIED: ${again.failed.length}, kinds ${[...new Set(again.failed.map((f) => f.kind))].join(', ')}; they are tried again at the next start`);
+      }
     }
     // Last, and on its own: a problem here never stops the rest of the registry.
     try {
@@ -341,7 +360,7 @@ import('./backup.mjs')
   .then(({ startBackups }) => {
     // The lab-result files go too (backup.mjs), from the same folder lab results use.
     const labDir = DB_PATH === ':memory:' ? null : process.env.LAB_RESULTS_DIR || require('node:path').join(require('node:path').dirname(DB_PATH), 'lab-results');
-    backups = startBackups({ db, labDir });
+    backups = startBackups({ db, labDir, deletions });
   })
   .catch((e) => console.error('BACKUP: the backup module did not load, so no backups are being made:', e.message));
 
@@ -918,6 +937,14 @@ const featuresServed = () => [
   // POST/GET /license-invites (lineage/license-invites.mjs): the mailbox a real two-party
   // license needs between issuer and licensee. A site that makes real licenses needs it.
   ...(licenseInvites ? ['license-invites-v1'] : []),
+  // The licensee's link works once (18 Dec 2026): accept takes `stepTokenHash`, and from then on
+  // the reveal and the activation take that step token, never the link's. A site that sends it
+  // needs a registry that keeps it: an older one ignores it and keeps taking the link's token.
+  ...(licenseInvites ? ['invite-step-token-v1'] : []),
+  // POST /prove-requests/:id/close, and `closeTokenHash` on asking (18 Dec 2026): the checker
+  // closes its request once an answer passes its own check. An older registry ignores the hash
+  // and has no close route.
+  ...(proveRequests ? ['prove-close-v1'] : []),
   ...(deals ? ['deals-v1'] : []),
   ...(paymentReceipts ? ['payment-receipts-v1'] : []),
   ...(passkeyVault ? ['passkey-vault-v1'] : []),
@@ -2154,6 +2181,8 @@ app.delete('/api/records', (req, res) => {
           // A malformed body still gets its tombstone, just without a proof code.
         }
         tombstones.mark(id, holder, fp, t);
+        // Deleted again if a restored backup brings it back (deletion-log.js).
+        deletions.note('record', { id });
         // Its own timestamps go with it, in the same transaction (security review of PR #145,
         // TSA-4): a deleted record stays deleted, and the registry keeps less, not more.
         recordStamps?.forgetRecord(id);
@@ -2552,7 +2581,11 @@ app.delete('/api/records/:id/license-notices/:ref', (req, res) => {
   if (!holder) return res.status(401).json({ error: 'holder key required' });
   if (!ownedRecord.get(req.params.id, holder)) return res.status(404).json({ error: 'no such record under this holder key', code: 'no-record' });
   if (!NOTICE_REF.test(req.params.ref)) return res.status(400).json({ error: 'ref must be 32 lowercase hexadecimal characters' });
-  const info = delNotice.run(req.params.id, req.params.ref, holder);
+  const info = db.transaction(() => {
+    const out = delNotice.run(req.params.id, req.params.ref, holder);
+    if (out.changes > 0) deletions.note('license-notice', { recordId: req.params.id, ref: req.params.ref });
+    return out;
+  })();
   if (info.changes === 0) return res.status(404).json({ error: 'no such notice' });
   res.json({ recordId: req.params.id, ref: req.params.ref, removed: true });
 });
@@ -2895,6 +2928,7 @@ app.delete('/api/licenses', (req, res) => {
         removed.push(id);
         // Deleted for good: its id can't be saved again, by anyone (tombstones.js).
         tombstones.markLicence(id, holder, t);
+        deletions.note('license', { id });
       } else notYours.push(id);
     }
   })(ids);
@@ -4344,6 +4378,8 @@ app.get('/prove-requests/:id', (req, res) => {
   res.set('Cache-Control', 'no-store');
   const r = proveRequests.get(req.params.id);
   if (!r) return res.status(404).json({ error: 'no such request, or it has expired' });
+  // Closed: a 404 too, so a page that doesn't know about closing says the request has ended.
+  if (r.closed) return res.status(404).json({ error: 'this request was answered and is closed', closed: true, closedAt: r.closedAt });
   res.json(r);
 });
 
@@ -4355,6 +4391,16 @@ app.post('/prove-requests/:id/answers', (req, res) => {
   if (!requireProve(res)) return;
   const { txId, token } = req.body || {};
   const { code, ...out } = proveRequests.answer(req.params.id, txId, token);
+  res.status(out.error ? (code ?? 400) : 200).json(out);
+});
+
+/**
+ * The checker closes its request once an answer passed its own check on chain: the answer's
+ * `txId` and the close token its page kept (only its hash came with the request).
+ */
+app.post('/prove-requests/:id/close', (req, res) => {
+  if (!requireProve(res)) return;
+  const { code, ...out } = proveRequests.close(req.params.id, req.body || {});
   res.status(out.error ? (code ?? 400) : 200).json(out);
 });
 
@@ -4597,6 +4643,9 @@ app.get('/alerts', (_req, res) => {
     if (b.labFilesFailed > 0) problems.push('lab-files-failing');
     if (b.large) problems.push('database-large');
   }
+  // A deletion not yet in the backup bucket an hour on (deletion-log.js): a restore now could
+  // bring back what it deleted.
+  if (b.deletionsBehind) problems.push('deletions-behind');
   if (tsaOn && batches?.tsaBehind()) problems.push('timestamps-behind');
   // A reversal of a change of keys is waiting to be confirmed (holder-move.js): whoever watches
   // this sees it during the hour before it can be carried out, so a leaked token can't do it quietly.
@@ -4713,6 +4762,20 @@ app.use((err, _req, res, _next) => {
 });
 
 module.exports = { app, db, convertPlaintextNow, setLabDomainOptions, relookLabDomains, lastDomainLookReset };
+
+// ---- deletes again after a restore (deletion-log.js) ----
+//
+// A restored backup (restore.mjs) arrives with the deletions made after it was taken, marked
+// not applied. They are applied here, before the registry listens, so nothing deleted is ever
+// served again. A kind whose table a module makes or changes on loading is tried again once
+// the lineage layer has loaded (above, after lab results); one that still fails is logged
+// loudly and left for the next start.
+{
+  const r = deletions.applyPending();
+  if (r.applied) console.log(`deletions applied again after a restore: ${r.applied}`);
+  if (r.failed.length) console.error(`DELETIONS NOT YET APPLIED: ${r.failed.length} (tried again once everything has loaded)`);
+  deletions.prune();
+}
 
 if (require.main === module) {
   const port = process.env.PORT || 8787;

@@ -486,10 +486,12 @@ const NOT_MOVED_TABLES = {
   holder_move_unrestored: { why: 'the change of keys’ own bookkeeping', columns: ['seq', 'action_id', 'for_key', 'tbl', 'row_json', 'reason', 'at', 'closed_at'] },
   holder_moves: { why: 'the change of keys’ own bookkeeping', columns: ['from_key', 'to_key', 'moved_at', 'by_operator'] },
   license_answers: { why: 'licensees’ signed answers, by statement', columns: ['statement', 'answer', 'reference_hash', 'signature', 'received_at', 'due_on'] },
-  license_invites: { why: 'licence invites, by their own tokens and nonces', columns: ['id', 'identity', 'label', 'created_at', 'accept_token_hash', 'issuer_token_hash', 'commit_hash', 'accepted_at', 'issuer_nonce', 'nonce_at', 'commitment', 'issuer_record', 'licensee_nonce', 'revealed_at', 'issue_tx', 'issued_at', 'activate_tx', 'activated_at'] },
+  license_invites: { why: 'licence invites, by their own tokens and nonces', columns: ['id', 'identity', 'label', 'created_at', 'accept_token_hash', 'issuer_token_hash', 'commit_hash', 'accepted_at', 'issuer_nonce', 'nonce_at', 'commitment', 'issuer_record', 'licensee_nonce', 'revealed_at', 'issue_tx', 'issued_at', 'activate_tx', 'activated_at', 'licensee_step_hash'] },
   passkey_vaults: { why: 'a passkey’s sealed vault, by a random vault id', columns: ['vault_id', 'write_hash', 'iv', 'ct', 'created_at', 'updated_at'] },
   payment_receipts: { why: 'payment partners’ signed receipts, by statement', columns: ['statement_fingerprint', 'partner', 'reference', 'receipt', 'signature', 'received_at'] },
-  prove_requests: { why: 'proof requests, by a random id', columns: ['id', 'identity', 'challenge', 'asker', 'created_at', 'answers', 'answer_token_hash'] },
+  prove_requests: { why: 'proof requests, by a random id', columns: ['id', 'identity', 'challenge', 'asker', 'created_at', 'answers', 'answer_token_hash', 'close_token_hash', 'closed_at', 'closed_tx'] },
+  deletion_log: { why: 'what people deleted, by the deleted thing\'s own ids, never a holder key (deletion-log.js)', columns: ['entry', 'kind', 'ref', 'at', 'shipped_at', 'applied_at'] },
+  deletion_log_meta: { why: 'the deletion log\'s signing key and prune point', columns: ['key', 'value'] },
   retractions: { why: 'labs’ retractions, by attestation id', columns: ['attestation_id', 'body', 'retracted_at'] },
   // Made only under a setting, so not in this test's schema; listed from their CREATE TABLE.
   lab_results_store: { why: 'which database a lab results folder belongs to (LAB_RESULTS_DIR)', columns: ['id'] },
@@ -518,6 +520,7 @@ const NOT_MOVED = {
   'batch_timestamps.signer': 'a timestamp authority’s certificate',
   'batches.tsa_signer': 'a timestamp authority’s certificate',
   'collections.key': 'a legacy key-value store’s own key, no holder in it',
+  'deletion_log_meta.key': 'the name of a deletion log setting, no holder in it',
   'deals.issuer_key': 'a deal’s own key, shared by its two parties, not a holder key',
   'deals.licensee_key': 'a deal’s own key, shared by its two parties, not a holder key',
   'license_invites.label': 'what the issuer calls the other party',
@@ -525,6 +528,7 @@ const NOT_MOVED = {
   'license_invites.issuer_nonce': 'an invite’s nonce',
   'license_invites.issuer_record': 'a record’s on-chain identity',
   'license_invites.licensee_nonce': 'an invite’s nonce',
+  'license_invites.licensee_step_hash': 'the hash of an invite’s own step token, not a holder key',
   'obligations_v2.beneficiary_id': 'a per-record party id, part of the row’s key; it stays as made',
   'prove_requests.asker': 'the name an asker typed',
   'record_timestamps.signer': 'a timestamp authority’s certificate',
@@ -550,6 +554,7 @@ const HEX_NOT_A_KEY = {
   'lab_results.sha256': 'the SHA-256 of an uploaded file',
   'transfers.to_handle': 'an HMAC of the recipient’s handle, not a key',
   'transfers.source_fingerprint': 'a proof code',
+  'deletion_log_meta.value': 'the deletion log’s own signing key (32 random bytes), not a holder key',
 };
 const HOLDER_LIKE = /holder|key|claimed|receiver|beneficiar|owner|party|_by$|signer|account|slot|sender|recipient|issuer|licensee|requester|asker|allow_to/i;
 

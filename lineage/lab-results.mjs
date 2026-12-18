@@ -232,7 +232,7 @@ export const folderFiles = (dir) => {
   };
 };
 
-export const createLabResults = (db, { now = () => Date.now(), files = memoryFiles(), limits = {} } = {}) => {
+export const createLabResults = (db, { now = () => Date.now(), files = memoryFiles(), limits = {}, deletions } = {}) => {
   const L = { ...RESULT_LIMITS, ...limits };
   db.exec(`
     CREATE TABLE IF NOT EXISTS lab_results (
@@ -580,12 +580,21 @@ export const createLabResults = (db, { now = () => Date.now(), files = memoryFil
       }
       const r = db.prepare('SELECT withdrawn_at FROM lab_results WHERE id = ? AND transfer_id = ?').get(resultId, t.id);
       if (!r) return { error: 'no such result', code: 404 };
+      // Logged with the change (deletion-log.js), so a restored backup can't bring the file back.
       if (sender) {
-        db.prepare('DELETE FROM lab_results WHERE id = ?').run(resultId);
+        db.transaction(() => {
+          db.prepare('DELETE FROM lab_results WHERE id = ?').run(resultId);
+          deletions?.note('lab-result', { id: resultId, withdrawn: false });
+        })();
         files.remove(resultId);
         return { ok: true };
       }
-      if (!r.withdrawn_at) db.prepare('UPDATE lab_results SET withdrawn_at = ? WHERE id = ?').run(now(), resultId);
+      if (!r.withdrawn_at) {
+        db.transaction(() => {
+          db.prepare('UPDATE lab_results SET withdrawn_at = ? WHERE id = ?').run(now(), resultId);
+          deletions?.note('lab-result', { id: resultId, withdrawn: true });
+        })();
+      }
       files.remove(resultId);
       return { ok: true, withdrawn: true };
     },
