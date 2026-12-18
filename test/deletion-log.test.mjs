@@ -327,4 +327,14 @@ test('a key change\'s reversal and an operator\'s put-back log a put-back for ea
   assert.equal(out.restored, 1);
   const pb = db.prepare("SELECT ref FROM deletion_log WHERE kind = 'put-back' ORDER BY seq").pluck().all().map((x) => JSON.parse(x));
   assert.deepEqual(pb, [{ k: 'record', r: { id: 'R7' } }, { k: 'record', r: { id: 'R8' } }]);
+
+  // A grant a leaver narrowed, put back to what the holder shared by an UPDATE: a put-back too.
+  db.exec('CREATE TABLE disclosure_grants (record_id TEXT PRIMARY KEY, holder_key TEXT NOT NULL, show TEXT, updated_at INTEGER, grant_values TEXT, for_fingerprint TEXT)');
+  db.prepare("INSERT INTO disclosure_grants VALUES ('R9', 'h1:x', '[\"existence\"]', 1, NULL, NULL)").run();
+  log.note('disclosure', { recordId: 'R9' });
+  createRestore(db, { onPutBack: (t, row) => log.putBack(t, row) }).restore({
+    X: 'h1:x', Y: 'h1:y',
+    copies: [{ tbl: 'disclosure_grants', row: { record_id: 'R9', holder_key: 'h1:y', show: '["existence","descent-clean"]', updated_at: 0, grant_values: null, for_fingerprint: null } }],
+  });
+  assert.equal(db.prepare("SELECT COUNT(*) FROM deletion_log WHERE kind = 'put-back' AND target = 'disclosure:{\"recordId\":\"R9\"}'").pluck().get(), 1);
 });

@@ -132,7 +132,7 @@ const startOn = (file) => {
 
 const DEL = 'veilcore-registry/mainnet/deletions/';
 const stamp = (t) => new Date(t).toISOString().replace(/[:.]/g, '-');
-const batchNames = () => [...objects.keys()].filter((k) => k.startsWith(DEL));
+const batchNames = () => [...objects.keys()].filter((k) => k.startsWith(DEL) && /\.s\d+-\d+\./.test(k));
 const topNumber = () => Math.max(...batchNames().map((n) => Number(/\.s\d+-(\d+)\./.exec(n)[1])));
 const sent = async () => waitFor('deletions sent', async () => (await call('GET', '/admin/backup', undefined, undefined, operator)).json.deletionsWaiting === 0);
 const backupNow = async () => {
@@ -219,20 +219,33 @@ test('none may be missing: a wrong folder, or a gap in the numbers, stops the re
   writeFileSync(file, objects.get(run.object2));
   await assert.rejects(
     restore({ from: { file }, to: join(dir, 'w1.db'), deletionsFrom: 'veilcore-registry/testnet', env: restoreEnv(), ...quiet }),
-    /holds no batch with deletion number \d+, which this backup says was sent/,
+    /holds no head marker signed with this database's key/,
   );
   const ok = await restore({ from: { file }, to: join(dir, 'w2.db'), deletionsFrom: 'veilcore-registry/mainnet', env: restoreEnv(), ...quiet });
   assert.equal(ok.deletions.fromBucket, 1, 'only the delete after the later backup');
   assert.deepEqual(startOn(join(dir, 'w2.db')).records, [run.r2]);
 
   // A batch gone from the middle: the numbers have a gap.
-  const first = batchNames().find((n) => /\.s1-/.test(n));
+  const first = batchNames().find((n) => /\.s1-\d+\./.test(n));
   const bytes = objects.get(first);
   objects.delete(first);
   try {
-    await assert.rejects(restore({ from: { object: run.object }, to: join(dir, 'w3.db'), env: restoreEnv(), ...quiet }), /missing deletion numbers 1 to/);
+    await assert.rejects(restore({ from: { object: run.object }, to: join(dir, 'w3.db'), env: restoreEnv(), ...quiet }), /missing deletion numbers from 1 /);
   } finally {
     objects.set(first, bytes);
+  }
+  // The later backup restores even once the batch holding its own last number is gone (the
+  // bucket's lifecycle removes batches ~181 days after upload): the fresh marker vouches for the folder.
+  const floorBatch = batchNames().find((n) => /\.s\d+-\d+\./.test(n) && !/\.s1-/.test(n) && Number(/\.s\d+-(\d+)\./.exec(n)[1]) < topNumber());
+  if (floorBatch) {
+    const keep = objects.get(floorBatch);
+    objects.delete(floorBatch);
+    try {
+      const ok2 = await restore({ from: { object: run.object2 }, to: join(dir, 'w4.db'), env: restoreEnv(), ...quiet });
+      assert.equal(ok2.deletions.fromBucket, 1);
+    } finally {
+      objects.set(floorBatch, keep);
+    }
   }
 });
 

@@ -111,7 +111,8 @@ test('a backup and its lab files go up, and come back whole', async () => {
   writeFileSync(live, 'this is not a database any more');
   writeFileSync(`${live}-journal`, 'stale journal');
   rmSync(labDir, { recursive: true, force: true });
-  const r = await restore({ from: { object }, to: live, replace: true, labDir, env: await env(), fetchImpl: fetch, ...quiet() });
+  // A registry without the deletion log (this test's bare database): restored without it, on purpose.
+  const r = await restore({ from: { object }, to: live, replace: true, labDir, withoutDeletions: true, env: await env(), fetchImpl: fetch, ...quiet() });
   assert.equal(r.records, 500);
   assert.equal(r.labFiles, 3);
   assert.equal(readFileSync(join(labDir, 'RESULT0000000002'), 'utf8'), 'locked-bytes-2');

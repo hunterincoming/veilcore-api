@@ -326,6 +326,31 @@ const batchText = (key, entries) => {
 };
 
 /**
+ * The head marker (review round 2): a small signed note of the highest number sent, uploaded
+ * again with every send and every backup, so the newest is always recent. A restore needs it to
+ * know the folder is the right one and how far the numbers must run, even for an old backup
+ * whose own last batch has long expired from the bucket.
+ */
+const signHead = (key, head, at) => createHmac('sha256', key).update(`veilcore/deletions-head/v1\n${head}\n${at}`).digest('hex');
+const markerText = (key, head, at) => JSON.stringify({ v: 1, head, at, sig: signHead(key, head, at) });
+/** Read a head marker: { head, at } if signed with one of `keys`, otherwise { error }. Never throws. */
+const readMarker = (text, keys) => {
+  const list = (Array.isArray(keys) ? keys : [keys]).filter(Boolean);
+  let m;
+  try {
+    m = JSON.parse(text);
+  } catch {
+    return { error: 'not JSON' };
+  }
+  if (!m || m.v !== 1 || !Number.isSafeInteger(m.head) || m.head < 0 || !Number.isSafeInteger(m.at) || typeof m.sig !== 'string' || !HEX64.test(m.sig)) {
+    return { error: 'not a head marker' };
+  }
+  if (!list.length) return { error: 'no signing key to check it with', noKey: true };
+  const ok = list.some((key) => timingSafeEqual(Buffer.from(signHead(key, m.head, m.at), 'hex'), Buffer.from(m.sig, 'hex')));
+  return ok ? { head: m.head, at: m.at } : { error: 'signature does not match' };
+};
+
+/**
  * Read one bucket object's text: { entries, from, to } if it is well formed and signed with one
  * of `keys`, otherwise { error, noKey? }. Never throws.
  */
@@ -358,13 +383,14 @@ const cleanEntry = (x) => {
 
 /**
  * Put entries into a (restored) database as not yet applied. Skips ones it has (by entry id)
- * and ones numbered at or below the last number it knows was sent (logged before it was copied,
- * so already in it, or pruned from it long ago). Returns how many were added. Used by
- * restore.mjs on the file before it goes live.
+ * and ones numbered at or below `floor`: by default the last number it knows was sent (logged
+ * before it was copied, so already in it, or pruned from it long ago). A restore takes the floor
+ * once, from the backup as restored, and passes it to every import (review round 2: an import
+ * raises the database's own number, which must not move the floor for the next one). Returns how
+ * many were added. Used by restore.mjs on the file before it goes live.
  */
-const importEntries = (db, entries) => {
+const importEntries = (db, entries, { floor = lastShippedOf(db) } = {}) => {
   ensureDeletionLog(db);
-  const floor = lastShippedOf(db);
   const put = db.prepare(
     `INSERT INTO deletion_log (entry, seq, kind, ref, target, at, shipped_at, applied_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, NULL) ON CONFLICT(entry) DO NOTHING`,
@@ -538,6 +564,10 @@ const setupDeletionLog = (db, { now = () => Date.now(), removeLabFile } = {}) =>
         if (top) raiseMeta(db, 'last_shipped_seq', top);
       })();
     },
+    /** The highest number known sent. */
+    lastShipped: () => lastShippedOf(db),
+    /** The head marker's text: the highest number known sent (or about to be, with `head`). */
+    markerFor: (head = lastShippedOf(db), at = now()) => markerText(signingKeyOf(db), head, at),
     /** The bucket object for these rows: { text, from, to }. */
     batchFor(rows) {
       const entries = rows.map(entryOf);
@@ -551,8 +581,8 @@ const setupDeletionLog = (db, { now = () => Date.now(), removeLabFile } = {}) =>
       return { n: r.n, oldestAt: r.oldest ?? null };
     },
     /**
-     * Drop rows older than KEEP_MS that are both sent and applied (never one still to send).
-     * At most once an hour unless `force`.
+     * Drop rows written more than KEEP_MS ago that are both sent and applied (never one still to
+     * send). At most once an hour unless `force`.
      */
     prune({ force = false } = {}) {
       const t = now();
@@ -573,6 +603,9 @@ module.exports = {
   entriesIn,
   readBatch,
   batchText,
+  markerText,
+  readMarker,
+  raiseMeta,
   signingKeyOf,
   lastShippedOf,
   labFileRemover,

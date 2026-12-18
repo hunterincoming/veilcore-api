@@ -30,13 +30,16 @@
 // --file, --deletions-from <folder> names it (e.g. veilcore-registry/mainnet). Only if the
 // bucket is truly gone, --without-deletions restores without them, and says so.
 //
-// None may be missing: each batch's name says which sequence numbers it holds, and the restored
-// file knows the last number it saw sent. The folder must hold a batch with that number and
-// every number after it, without a gap, or the restore stops (a wrong or empty folder can't pass
-// as "nothing to bring back"). A batch after the backup that doesn't open, or isn't signed with
-// the database's key, stops it too, unless --skip-unchecked-deletions is given (it then says how
-// many were left out); one from before the backup is skipped, as everything in it is in the
-// backup already. A backup made before deletions were logged holds no signing key: name a newer
+// None may be missing. The folder holds, beside the batches, a signed head marker naming the
+// highest number sent, uploaded again with every send and every backup, so the newest is always
+// recent whatever the bucket's lifecycle has removed. The restore needs a marker signed with the
+// database's key (a wrong or empty folder has none) at or past the last number the backup knew
+// was sent, and batches that pass the signature check covering every number from there up to
+// the marker, without a gap. Only checked batches count towards that: an object someone else
+// put in the folder can't fake one, nor block the restore by its name alone. A batch after the
+// backup that doesn't open, or isn't signed with the database's key, stops the restore unless
+// --skip-unchecked-deletions is given (it then says how many were left out); one from before the
+// backup is skipped, as everything in it is in the backup already. A backup made before deletions were logged holds no signing key: name a newer
 // backup with --deletions-key-from <file or bucket object> to check the batches with its key.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -51,7 +54,13 @@ import { AwsClient } from 'aws4fetch';
 
 const require = createRequire(import.meta.url);
 const Database = require('better-sqlite3');
-const { ensureDeletionLog, entriesIn, importEntries, readBatch, signingKeyOf, lastShippedOf } = require('./deletion-log.js');
+const { ensureDeletionLog, entriesIn, importEntries, readBatch, readMarker, raiseMeta, signingKeyOf, lastShippedOf } = require('./deletion-log.js');
+
+/** The number in a head marker's name (…head-40.…), or null. */
+export const headOf = (name) => {
+  const m = /\.head-(\d+)\.[0-9a-f]+\.age$/.exec(String(name));
+  return m ? Number(m[1]) : null;
+};
 
 /** The sequence numbers in a deletions batch's name (…s12-40.…): { from, to }, or null. */
 export const rangeOf = (name) => {
@@ -177,7 +186,9 @@ export const restore = async ({
   const identity = identitiesFrom(env.AGE_IDENTITY);
   if (existsSync(to) && !replace) throw new Error(`${to} exists: add --replace to put the backup in its place`);
   // Where the deletions batches are: beside the backup, or where --deletions-from says.
-  const folder = from.object ? from.object.split('/').slice(0, -1).join('/') : deletionsFrom ? String(deletionsFrom).replace(/\/+$/, '') : null;
+  // --without-deletions leaves the bucket's deletions out even beside a bucket backup (a bucket
+  // whose deletions/ folder is gone, or a registry from before the log): said loudly below.
+  const folder = withoutDeletions ? null : from.object ? from.object.split('/').slice(0, -1).join('/') : deletionsFrom ? String(deletionsFrom).replace(/\/+$/, '') : null;
   if (replace && !folder && !withoutDeletions) {
     throw new Error(
       'a restore into service must bring back what was deleted since the backup: use --from-bucket, or --deletions-from <bucket folder> (e.g. veilcore-registry/mainnet); --without-deletions only if the bucket is gone',
@@ -222,12 +233,11 @@ export const restore = async ({
       env,
       fetchImpl,
     });
-    if (withoutDeletions && !folder) log('WITHOUT DELETIONS FROM THE BUCKET: anything deleted after this backup was taken, and not in the file it replaces, comes back');
+    if (withoutDeletions) log('WITHOUT DELETIONS FROM THE BUCKET: anything deleted after this backup was taken, and not in the file it replaces, comes back');
     log(
       `deletions to apply again at start-up: ${dels.added} (${dels.fromBucket} from ${dels.batches} bucket batches, ${dels.fromOld} from the file it replaces)` +
         (dels.unchecked ? `; ${dels.unchecked} batches LEFT OUT (did not open or not signed with this database's key)` : '') +
-        (dels.oldUnreadable ? '; the file it replaces did not open, so deletions it had not sent are not carried over' : '') +
-        (dels.nothingToCheck ? '; NOTE: this backup knows of no deletion sent before it and the folder holds none, so there was nothing to check the folder against' : ''),
+        (dels.oldUnreadable ? '; the file it replaces did not open, so deletions it had not sent are not carried over' : ''),
     );
     let keptAs;
     if (existsSync(to)) {
@@ -262,32 +272,46 @@ export const restore = async ({
   }
 };
 
+/** Open one bucket object with `identity`, as text; null if it doesn't open. */
+const openText = async (bucket, name, identity, fetchImpl) => {
+  try {
+    const d = new Decrypter();
+    for (const one of Array.isArray(identity) ? identity : [identity]) d.addIdentity(one);
+    return await d.decrypt(new Uint8Array(await new Response(await bucket.object(name, fetchImpl)).arrayBuffer()), 'text');
+  } catch {
+    return null;
+  }
+};
+
 /**
  * Copy into the restored file (`part`) the deletions it lacks: from the file it replaces
  * (`old`, when it opens) and from the bucket `folder`'s deletions/ batches numbered after the
- * last one the restored file knew was sent. The batches must cover those numbers without a gap.
- * Each one needed must open with `identity` and be signed with the signing key of the restored
- * file, of the file it replaces, or one of `keysFrom`; otherwise this throws, unless
- * `skipUnchecked`. A batch dated before the backup (`backupAt`) that fails either way is skipped.
- * They go in marked not applied: the registry applies them when it starts.
+ * last one the restored backup knew was sent (the floor, taken once, before either import).
+ * The newest head marker signed with a known key says how far the numbers must run; checked
+ * batches must cover them without a gap. Keys: the restored file's, the replaced file's, and
+ * `keysFrom`. A batch after the backup (`backupAt`) that doesn't open or isn't signed throws,
+ * unless `skipUnchecked`; one before it is skipped. They go in marked not applied: the registry
+ * applies them when it starts.
  */
 export const carryDeletions = async ({ part, old, folder, backupAt, identity, keysFrom = [], skipUnchecked = false, env, fetchImpl = fetch }) => {
-  const out = { added: 0, fromOld: 0, fromBucket: 0, batches: 0, unchecked: 0, oldUnreadable: false, nothingToCheck: false };
+  const out = { added: 0, fromOld: 0, fromBucket: 0, batches: 0, unchecked: 0, oldUnreadable: false };
   const db = new Database(part);
   try {
     ensureDeletionLog(db);
     const own = signingKeyOf(db);
     const keys = [own, ...keysFrom].filter(Boolean);
-    // The last number this backup knew was sent: every number up to it is in it already.
-    const sent = lastShippedOf(db);
-    out.lastSent = sent;
+    // The floor, once, from the backup as restored: every number up to it is in it already. Both
+    // imports use it; an import raises the file's own number, which must not move the floor.
+    const floor = lastShippedOf(db);
+    out.lastSent = floor;
+    let oldEntries = [];
     if (old) {
       try {
         const o = new Database(old, { readonly: true, fileMustExist: true });
         try {
           const k = signingKeyOf(o);
           if (k && !keys.some((x) => x.equals(k))) keys.push(k);
-          out.fromOld = importEntries(db, entriesIn(o));
+          oldEntries = entriesIn(o);
         } finally {
           o.close();
         }
@@ -295,55 +319,79 @@ export const carryDeletions = async ({ part, old, folder, backupAt, identity, ke
         out.oldUnreadable = true;
       }
     }
+    let toImport = [];
+    let head = 0;
     if (folder) {
       const bucket = s3(env);
       const prefix = `${folder}/deletions/`;
-      const all = (await bucket.list(prefix, fetchImpl)).map((name) => ({ name, at: stampOf(name), range: rangeOf(name) })).filter((b) => b.range);
-      // None missing: a batch holding the last number sent, and every number after it.
-      if (sent > 0 && !all.some((b) => b.range.from <= sent && sent <= b.range.to)) {
+      const listed = (await bucket.list(prefix, fetchImpl)).map((name) => ({ name, at: stampOf(name), range: rangeOf(name), head: headOf(name) }));
+      const noKeyMessage =
+        'this backup was made before deletions were logged (it holds no signing key), so the deletion batches sent since can\'t be checked against it. ' +
+        'Add --deletions-key-from <a newer backup: a downloaded file, or its name in the bucket> to check them with that backup\'s key';
+      // The newest head marker that checks out. A marker that doesn't is skipped: it can't block.
+      const markers = listed.filter((b) => b.head !== null).sort((a, b) => (b.at ?? 0) - (a.at ?? 0) || b.head - a.head);
+      let marker = null;
+      for (const m of markers) {
+        const text = await openText(bucket, m.name, identity, fetchImpl);
+        if (text === null) continue;
+        const r = readMarker(text, keys);
+        if (r.noKey) throw new Error(noKeyMessage);
+        if (r.head !== undefined) { marker = r; break; }
+      }
+      if (!marker) {
         throw new Error(
-          `${prefix} holds no batch with deletion number ${sent}, which this backup says was sent: is it the right folder (--deletions-from)? If it is, batches are missing`,
+          `${prefix} holds no head marker signed with this database's key: is it the right folder (--deletions-from)? ` +
+            'The registry puts one there with every send and every backup; without it nothing can be checked (--without-deletions only if the bucket is gone)',
         );
       }
-      const after = all.filter((b) => b.range.to > sent).sort((a, b) => a.range.from - b.range.from || a.range.to - b.range.to);
-      let next = sent + 1;
-      for (const b of after) {
-        if (b.range.from > next) throw new Error(`${prefix} is missing deletion numbers ${next} to ${b.range.from - 1}: batches are missing, so a restore now could bring back what they deleted`);
-        next = Math.max(next, b.range.to + 1);
+      head = marker.head;
+      if (head < floor) {
+        throw new Error(`${prefix} says deletions were sent up to number ${head}, but this backup knew of ${floor}: it is not this registry's folder, or its newest markers are missing`);
       }
-      if (sent === 0 && !all.length) out.nothingToCheck = true;
-      for (const b of after) {
+      // Open every batch that may hold a number past the floor; only the checked ones count.
+      const covered = [];
+      for (const b of listed.filter((x) => x.range && x.range.to > floor).sort((x, y) => x.range.from - y.range.from)) {
         const beforeBackup = backupAt !== null && b.at !== null && b.at < backupAt;
-        out.batches += 1;
-        let text;
-        try {
-          const d = new Decrypter();
-          for (const one of Array.isArray(identity) ? identity : [identity]) d.addIdentity(one);
-          text = await d.decrypt(new Uint8Array(await new Response(await bucket.object(b.name, fetchImpl)).arrayBuffer()), 'text');
-        } catch {
-          // Sent before the backup was taken: everything in it is in the backup already, so a
-          // batch sealed to a key since destroyed (docs/rotate-backup-key.md) is not needed.
-          if (beforeBackup) { out.batches -= 1; continue; }
-          if (skipUnchecked) { out.unchecked += 1; continue; }
-          const kid = /\.key-([0-9a-f]{12})\./.exec(b.name)?.[1];
-          throw new Error(`the deletions batch ${b.name} did not open${kid ? ` (sealed to key ${kid}: put that private key in AGE_IDENTITY too)` : ''}`);
-        }
-        let batch = readBatch(text, keys);
+        const text = await openText(bucket, b.name, identity, fetchImpl);
+        let batch = text === null ? { error: 'did not open' } : readBatch(text, keys);
         if (batch.entries && (batch.from !== b.range.from || batch.to !== b.range.to)) batch = { error: 'its name does not match the numbers it holds' };
         if (!batch.entries) {
-          if (beforeBackup) { out.batches -= 1; continue; }
+          // Sent before the backup was taken: everything in it is in the backup already (a batch
+          // sealed to a key since destroyed, docs/rotate-backup-key.md, is not needed).
+          if (beforeBackup) continue;
           if (skipUnchecked) { out.unchecked += 1; continue; }
-          if (!own && !keysFrom.length) {
-            throw new Error(
-              'this backup was made before deletions were logged (it holds no signing key), so the deletion batches sent since can\'t be checked against it. ' +
-                'Add --deletions-key-from <a newer backup: a downloaded file, or its name in the bucket> to check them with that backup\'s key',
-            );
+          if (batch.noKey) throw new Error(noKeyMessage);
+          if (text === null) {
+            const kid = /\.key-([0-9a-f]{12})\./.exec(b.name)?.[1];
+            throw new Error(`the deletions batch ${b.name} did not open${kid ? ` (sealed to key ${kid}: put that private key in AGE_IDENTITY too)` : ''}`);
           }
           throw new Error(`the deletions batch ${b.name} is not signed with this database's key (${batch.error}); someone other than the registry may have written it. Stop and look; --skip-unchecked-deletions restores without it`);
         }
-        out.fromBucket += importEntries(db, batch.entries.map((e) => ({ ...e, shipped: true })));
+        out.batches += 1;
+        covered.push(batch);
+        toImport.push(...batch.entries.map((e) => ({ ...e, shipped: true })));
+      }
+      // Every number from the floor to the marker, in checked batches, without a gap.
+      let next = floor + 1;
+      for (const b of covered.sort((x, y) => x.from - y.from)) {
+        if (b.from > next && next <= head) break;
+        next = Math.max(next, b.to + 1);
+      }
+      if (next <= head) {
+        throw new Error(`${prefix} is missing deletion numbers from ${next} (up to ${head}): batches are missing or didn't check out, so a restore now could bring back what they deleted`);
       }
     }
+    // The file it replaces first, then the bucket: both with the same floor.
+    db.transaction(() => {
+      out.fromOld = importEntries(db, oldEntries, { floor });
+      out.fromBucket = importEntries(db, toImport, { floor });
+      // Numbers given out from now on come after every number the folder has seen, so none is
+      // used again (a batch left out, or entries not brought back, keep theirs).
+      if (head) {
+        raiseMeta(db, 'next_seq', head + 1);
+        raiseMeta(db, 'last_shipped_seq', head);
+      }
+    })();
     out.added = out.fromOld + out.fromBucket;
     return out;
   } finally {

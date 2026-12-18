@@ -297,6 +297,9 @@ const createRestore = (db, { onPutBack = () => {} } = {}) => {
       const set = cols.filter((c) => !o.key.includes(c));
       db.prepare(`UPDATE ${t} SET ${set.map((c) => `${c} = ?`).join(', ')} WHERE ${whereKey(o)}`)
         .run(...set.map((c) => row[c] ?? null), ...keyVals(o, row));
+      // A grant put back to what the holder shared (a leaver may have narrowed it): a put-back too,
+      // so a restore doesn't remove it again for the leaver's narrowing (deletion-log.js).
+      if (t === 'disclosure_grants') onPutBack(t, row);
     }
     plan.insert.sort((a, b) => (INSERT_FIRST.includes(b.t) ? 1 : 0) - (INSERT_FIRST.includes(a.t) ? 1 : 0));
     let restored = plan.update.length;

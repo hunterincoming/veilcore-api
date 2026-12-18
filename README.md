@@ -256,8 +256,9 @@ database):
    - `made before deletions were logged`: the backup is from before 18 Dec 2026 and holds no
      signing key. Add `--deletions-key-from "<name of a newer backup>"` (from the same file
      browser) and run it again.
-   - `holds no batch with deletion number …` or `missing deletion numbers …`: batches are not
-     where they should be. Check the backup's folder; don't go on until it is understood.
+   - `holds no head marker …`, `says deletions were sent up to number …` or `missing deletion
+     numbers …`: the folder isn't this registry's, or batches are missing. Check the backup's
+     folder; don't go on until it is understood.
    - `not signed with this database's key`: someone other than the registry may have written
      into the bucket. Stop and look before going on.
 4. Set the start command back to empty (the default, `npm start`) and redeploy. Delete
@@ -273,8 +274,9 @@ it was when the backup was taken, so whatever changed since is undone, with thes
   released obligation, a removed or withdrawn lab report (and its file), the account copy or
   one way in to it, a passkey copy;
 - sharing narrowed: a disclosure grant that stopped sharing a key or a value. Done again, the
-  record's grant is removed altogether (fail closed, nothing shared) until the holder's app
-  sends its grant again.
+  record's grant is removed altogether (fail closed, nothing shared). It stays off until the
+  holder shares that record again; the site today does not send it again by itself (a site
+  change to re-send grants the registry no longer lists is planned).
 
 How: each of these writes a line in `deletion_log` in the same transaction: a random entry
 id, a sequence number, the kind, the ids that name it (an id outside the usual form as its
@@ -282,17 +284,30 @@ SHA-256), and when. Never what it held: no body, name, proof code, shared value 
 Within seconds the backup sends new lines to the bucket under `<prefix>/<network>/deletions/`,
 each batch named for the numbers it holds, sealed to the backup key and signed with a key kept
 in the database (in every backup, never in the bucket alone: the bucket's upload key can't add
-deletions of its own). `restore.mjs` copies into the restored file every line after the last
-number the backup knew was sent, from the bucket and from the file it replaces when that still
-opens; the numbers must run without a gap, so a wrong or empty folder can't pass. A backup
-holds a line exactly when it holds the change (one transaction), so a change made before the
-backup is not done again: something deleted and then made again before it stays. A reversal of
-a change of keys, or the operator putting a kept copy back, writes a "put back" line for each
-row it puts back; a delete with a later put-back of the same thing is not done again, so a
-record deleted with a stolen key and put back stays put back. A restore into service
-(`--replace`) without the bucket's lines is refused; `--without-deletions` exists only for a
-bucket that is gone. Lines are kept 30 days after they are sent and applied (never pruned
-before they are sent); the bucket's copies live as long as the backups.
+deletions of its own). With every send and every backup it also puts up a signed head marker
+naming the highest number sent, so the newest marker is always recent.
+
+`restore.mjs` takes, once, the last number the backup knew was sent, and copies into the
+restored file every line after it: from the file it replaces when that still opens, and from
+the bucket. It needs the newest marker signed with the database's key (a wrong or empty folder
+has none, and the restore stops) and batches that pass the signature check covering every
+number up to that marker without a gap; an object someone else put there counts for nothing
+and, after the backup, stops the restore unless `--skip-unchecked-deletions`. A backup holds a
+line exactly when it holds the change (one transaction), so a change made before the backup is
+not done again: something deleted and then made again before it stays. A reversal of a change
+of keys, or the operator putting a kept copy back, writes a "put back" line for each row it
+puts back (and for a grant it puts back to what the holder shared); a delete with a later
+put-back of the same thing is not done again, so a record deleted with a stolen key and put back
+stays put back. A restore into service (`--replace`) without the bucket's lines is refused;
+`--without-deletions` exists only for a bucket that is gone (numbers are then given out again
+from the backup's, and a later restore can't tell those apart from the lost ones: restore again
+with the bucket as soon as it is back).
+
+Retention: a line is pruned 30 days after it was written, and never before it has been sent.
+In the bucket, each batch and each marker is removed by the lifecycle rule about 181 days after
+its own upload. A restore needs only the batches sent after its backup, which are younger than
+the backup, and the newest marker, which is never older than a day; so an old backup still
+restores after its own last batch has expired.
 
 Not covered, and undone by a restore like any other change since the backup:
 - a change of keys, and its reversal (the kept copies are in the backup: redo the reversal);
@@ -1838,7 +1853,9 @@ in it is believed, the checker's page checks the answer on chain.
   reads the chain), so only the page that can, closes. Until then, answers that fail the check
   still come in within the limits above (5 at a time). The checker's page clears each one its
   check refused with `POST /prove-requests/:id/refuse` (`txId`, close `token`): its place is
-  free again, and that answer is refused if sent again (409, `reason: "refused"`). Someone
+  free again, and that answer is refused if sent again (409, `reason: "refused"`). Only for a
+  definite failure on chain (the transaction exists and is not this proof); never for "not
+  found yet" or an unreachable indexer, or the real answer, once refused, can never be sent. Someone
   holding the link can still post new junk faster than it is cleared, so the real answer may
   wait for a free place: the link stays a secret. A closed request keeps its id, its two token
   hashes, when it was made and closed, and the answer it closed on, for a day (the identity,

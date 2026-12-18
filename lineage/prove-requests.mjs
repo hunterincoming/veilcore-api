@@ -265,6 +265,11 @@ export const createProveRequests = (db, { now = () => Date.now(), limits = {} } 
     },
 
     /**
+     * Only for a definite failure on chain: the transaction exists and is not this proof (wrong
+     * call, challenge or identity). Never for "not found yet", "indexer unreachable" or any check
+     * that may pass later: a refused answer can't be sent again, so the real one would be locked
+     * out for good (review round 2).
+     *
      * The checker clears an answer that failed its own check on chain, with the close token: its
      * place is free again for the real answer, and the same answer can't be sent again (the last
      * 100 are remembered). Refusing one already gone is fine.

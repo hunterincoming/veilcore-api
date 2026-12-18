@@ -324,6 +324,14 @@ const sendLabFiles = async (db, cfg, labDir, fetchImpl) => {
 export const deletionsObjectName = (cfg, from, to, at = new Date()) =>
   `${cfg.prefix}/${cfg.network}/deletions/${stamp(at)}.key-${cfg.recipientId}.s${from}-${to}.${randomBytes(6).toString('hex')}.age`;
 
+/**
+ * The bucket name for a head marker (deletion-log.js): the highest deletion number sent. One goes
+ * up with every send and every backup, so the newest is always recent, whatever the bucket's
+ * lifecycle has removed: a restore checks the folder against it (restore.mjs).
+ */
+export const headObjectName = (cfg, head, at = new Date()) =>
+  `${cfg.prefix}/${cfg.network}/deletions/${stamp(at)}.key-${cfg.recipientId}.head-${head}.${randomBytes(6).toString('hex')}.age`;
+
 /** Seal a batch's text to the backup key (age; no gzip, it is small). */
 export const sealText = async (text, recipient) => {
   const e = new Encrypter();
@@ -427,6 +435,16 @@ export const startBackups = ({ db, labDir = null, deletions = null, env = proces
       rmSync(snap.path, { force: true });
       rmSync(`${snap.path}.gz.age`, { force: true });
     }
+    // The deletions head marker, fresh with every backup (restore.mjs checks the folder against
+    // the newest one), and anything still waiting to go.
+    if (deletions) {
+      try {
+        await upload(cfg, headObjectName(cfg, deletions.lastShipped()), await sealText(deletions.markerFor(), cfg.recipient), fetchImpl);
+      } catch (e) {
+        state.deletionsLastError = typeof e?.code === 'string' && /^[a-z0-9-]{1,32}$/.test(e.code) ? e.code : 'failed';
+      }
+      void sendDeletions();
+    }
     // Lab files after the database: a database without its newest files restores fine
     // (those answer "ask the lab to send it again"), files without their database don't.
     const lab = await sendLabFiles(db, cfg, labDir, fetchImpl);
@@ -467,6 +485,9 @@ export const startBackups = ({ db, labDir = null, deletions = null, env = proces
     if (!deletions) return { ok: true, sent: 0 };
     if (sendingDeletions) return sendingDeletions;
     sendingDeletions = (async () => {
+      // Yield first: with nothing to send this would otherwise finish, and clear the flag below,
+      // before the flag is even set, leaving it set for good (every later send then waited on it).
+      await null;
       let sent = 0;
       try {
         for (;;) {
@@ -475,6 +496,10 @@ export const startBackups = ({ db, labDir = null, deletions = null, env = proces
           const batch = deletions.batchFor(rows);
           const body = await sealText(batch.text, cfg.recipient);
           await upload(cfg, deletionsObjectName(cfg, batch.from, batch.to), body, fetchImpl);
+          // The marker before the rows are marked sent: a backup taken in between then never
+          // knows of a number the newest marker doesn't (a failed marker sends the batch again).
+          const head = Math.max(deletions.lastShipped(), batch.to);
+          await upload(cfg, headObjectName(cfg, head), await sealText(deletions.markerFor(head), cfg.recipient), fetchImpl);
           deletions.markShipped(rows.map((r) => r.entry));
           sent += rows.length;
           state.deletionsLastSentAt = new Date().toISOString();
