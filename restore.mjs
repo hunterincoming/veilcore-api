@@ -328,15 +328,18 @@ export const carryDeletions = async ({ part, old, folder, backupAt, identity, ke
       const noKeyMessage =
         'this backup was made before deletions were logged (it holds no signing key), so the deletion batches sent since can\'t be checked against it. ' +
         'Add --deletions-key-from <a newer backup: a downloaded file, or its name in the bucket> to check them with that backup\'s key';
-      // The newest head marker that checks out. A marker that doesn't is skipped: it can't block.
-      const markers = listed.filter((b) => b.head !== null).sort((a, b) => (b.at ?? 0) - (a.at ?? 0) || b.head - a.head);
+      // The highest head marker that checks out, by the number in its name, never its date (a
+      // genuine older marker put up again under a newer date, or a clock that was off, must not
+      // win: review round 3). It counts only if the number it signs is the one its name says.
+      // One that doesn't check out is skipped: it can't block.
+      const markers = listed.filter((b) => b.head !== null).sort((a, b) => b.head - a.head || (b.at ?? 0) - (a.at ?? 0));
       let marker = null;
       for (const m of markers) {
         const text = await openText(bucket, m.name, identity, fetchImpl);
         if (text === null) continue;
         const r = readMarker(text, keys);
         if (r.noKey) throw new Error(noKeyMessage);
-        if (r.head !== undefined) { marker = r; break; }
+        if (r.head !== undefined && r.head === m.head) { marker = r; break; }
       }
       if (!marker) {
         throw new Error(

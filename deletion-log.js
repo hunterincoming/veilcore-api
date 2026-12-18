@@ -28,8 +28,10 @@
 //
 // Put back (review of PR #22). The operator's reversal of a change of keys, and putting back a
 // kept copy, can put back a row someone deleted with a stolen key (holder-move-restore.js).
-// Each such row writes a "put-back" entry for its id, sent like the others; a delete is not
-// applied again when a later put-back names the same thing, so a restore of an older backup
+// Each such row writes a "put-back" entry for its id, with the log's number when the copy it came
+// from was taken, sent like the others. A delete or narrowing numbered after that copy and before
+// the put-back (what the thief did) is not applied again; one numbered before the copy (what the
+// holder did) still is (review round 3). So a restore of an older backup
 // does not delete the victim's record a second time.
 //
 // What this can't cover: a delete made in the seconds before the whole volume is lost, while
@@ -231,11 +233,18 @@ const refFor = (kind, r, { hashOdd = false } = {}) => {
 /** What a ref is about, as one text: put-backs and deletes of the same thing compare equal. */
 const targetOf = (kind, ref) => `${kind}:${JSON.stringify(ref)}`;
 
-/** A put-back entry's ref: { k, r } naming the thing put back. */
+/**
+ * A put-back entry's ref: { k, r, since } naming the thing put back, and the log's number when
+ * the copy it came from was taken. It cancels only deletes and narrowings of that thing numbered
+ * after `since` and before itself: what a thief did between the copy and the put-back. What the
+ * holder did before the copy was taken stays done (review round 3).
+ */
 const putBackRef = (r) => {
   if (!r || typeof r.k !== 'string' || r.k === 'put-back' || !KINDS[r.k]) return null;
   const inner = refFor(r.k, r.r);
-  return inner ? { k: r.k, r: inner } : null;
+  const since = r.since === undefined ? 0 : r.since;
+  if (!Number.isSafeInteger(since) || since < 0) return null;
+  return inner ? { k: r.k, r: inner, since } : null;
 };
 
 /** Any kind's ref, the put-back kind included. */
@@ -504,11 +513,13 @@ const setupDeletionLog = (db, { now = () => Date.now(), removeLabFile } = {}) =>
      * earlier delete of the same thing is then not applied again after a restore. A table with
      * no matching kind is ignored.
      */
-    putBack(table, row) {
+    putBack(table, row, since = 0) {
       const p = putBackFor(table, row);
-      const r = p && putBackRef({ k: p.k, r: refFor(p.k, p.r, { hashOdd: true }) });
+      const r = p && putBackRef({ k: p.k, r: refFor(p.k, p.r, { hashOdd: true }), since });
       if (r) write('put-back', r);
     },
+    /** The last number given out so far (0 if none): what a copy taken now is as of. */
+    currentSeq: () => Math.max(0, metaInt(db, 'next_seq') - 1),
     onNote(f) {
       listeners.add(f);
       return () => listeners.delete(f);
@@ -523,7 +534,10 @@ const setupDeletionLog = (db, { now = () => Date.now(), removeLabFile } = {}) =>
     applyPending() {
       const rows = db.prepare('SELECT entry, seq, kind, ref, target, at FROM deletion_log WHERE applied_at IS NULL ORDER BY seq, entry').all();
       const mark = db.prepare('UPDATE deletion_log SET applied_at = ? WHERE entry = ?');
-      const putBackAfter = db.prepare("SELECT 1 FROM deletion_log WHERE target = ? AND kind = 'put-back' AND seq > ? LIMIT 1");
+      // A later put-back of the same thing, from a copy taken before this change.
+      const putBackAfter = db.prepare(
+        "SELECT 1 FROM deletion_log WHERE target = ? AND kind = 'put-back' AND seq > ? AND COALESCE(json_extract(ref, '$.since'), 0) < ? LIMIT 1",
+      );
       let applied = 0;
       let skipped = 0;
       const failed = [];
@@ -531,7 +545,7 @@ const setupDeletionLog = (db, { now = () => Date.now(), removeLabFile } = {}) =>
         try {
           const ref = anyRef(row.kind, JSON.parse(row.ref));
           if (!ref) throw new Error('unknown kind or malformed ref');
-          const skip = row.kind === 'put-back' || !!putBackAfter.get(row.target, row.seq);
+          const skip = row.kind === 'put-back' || !!putBackAfter.get(row.target, row.seq, row.seq);
           db.transaction(() => {
             if (!skip) applyOne(db, row.kind, ref, row.at, ctx);
             mark.run(now(), row.entry);

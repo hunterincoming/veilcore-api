@@ -321,19 +321,20 @@ test('a key change\'s reversal and an operator\'s put-back log a put-back for ea
   db.exec(`CREATE TABLE records (id TEXT PRIMARY KEY, holder_key TEXT NOT NULL, body TEXT NOT NULL, updated_at INTEGER NOT NULL, first_seen INTEGER);
            CREATE TABLE record_tombstones (id TEXT PRIMARY KEY, holder_key TEXT NOT NULL, fingerprint TEXT, deleted_at INTEGER NOT NULL);`);
   const log = setupDeletionLog(db);
-  const r = createRestore(db, { onPutBack: (t, row) => log.putBack(t, row) });
-  assert.equal(r.putBackOne('records', { id: 'R7', holder_key: 'h1:a', body: '{}', updated_at: 0 }).ok, true);
-  const out = r.restore({ X: 'h1:x', Y: 'h1:y', copies: [{ tbl: 'records', row: { id: 'R8', holder_key: 'h1:y', body: '{}', updated_at: 0 } }] });
+  const r = createRestore(db, { onPutBack: (t, row, since) => log.putBack(t, row, since) });
+  // Each with the deletion log's number when its copy was taken (holder-move.js keeps it with the copy).
+  assert.equal(r.putBackOne('records', { id: 'R7', holder_key: 'h1:a', body: '{}', updated_at: 0 }, 3).ok, true);
+  const out = r.restore({ X: 'h1:x', Y: 'h1:y', since: 5, copies: [{ tbl: 'records', row: { id: 'R8', holder_key: 'h1:y', body: '{}', updated_at: 0 } }] });
   assert.equal(out.restored, 1);
   const pb = db.prepare("SELECT ref FROM deletion_log WHERE kind = 'put-back' ORDER BY seq").pluck().all().map((x) => JSON.parse(x));
-  assert.deepEqual(pb, [{ k: 'record', r: { id: 'R7' } }, { k: 'record', r: { id: 'R8' } }]);
+  assert.deepEqual(pb, [{ k: 'record', r: { id: 'R7' }, since: 3 }, { k: 'record', r: { id: 'R8' }, since: 5 }]);
 
   // A grant a leaver narrowed, put back to what the holder shared by an UPDATE: a put-back too.
   db.exec('CREATE TABLE disclosure_grants (record_id TEXT PRIMARY KEY, holder_key TEXT NOT NULL, show TEXT, updated_at INTEGER, grant_values TEXT, for_fingerprint TEXT)');
   db.prepare("INSERT INTO disclosure_grants VALUES ('R9', 'h1:x', '[\"existence\"]', 1, NULL, NULL)").run();
   log.note('disclosure', { recordId: 'R9' });
-  createRestore(db, { onPutBack: (t, row) => log.putBack(t, row) }).restore({
-    X: 'h1:x', Y: 'h1:y',
+  createRestore(db, { onPutBack: (t, row, since) => log.putBack(t, row, since) }).restore({
+    X: 'h1:x', Y: 'h1:y', since: log.currentSeq() - 1,
     copies: [{ tbl: 'disclosure_grants', row: { record_id: 'R9', holder_key: 'h1:y', show: '["existence","descent-clean"]', updated_at: 0, grant_values: null, for_fingerprint: null } }],
   });
   assert.equal(db.prepare("SELECT COUNT(*) FROM deletion_log WHERE kind = 'put-back' AND target = 'disclosure:{\"recordId\":\"R9\"}'").pluck().get(), 1);

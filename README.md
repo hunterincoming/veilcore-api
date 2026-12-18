@@ -296,9 +296,11 @@ and, after the backup, stops the restore unless `--skip-unchecked-deletions`. A 
 line exactly when it holds the change (one transaction), so a change made before the backup is
 not done again: something deleted and then made again before it stays. A reversal of a change
 of keys, or the operator putting a kept copy back, writes a "put back" line for each row it
-puts back (and for a grant it puts back to what the holder shared); a delete with a later
-put-back of the same thing is not done again, so a record deleted with a stolen key and put back
-stays put back. A restore into service (`--replace`) without the bucket's lines is refused;
+puts back (and for a grant it puts back to what the holder shared), with the log's number when
+the copy it came from was taken. A delete or narrowing of the same thing numbered after that
+copy and before the put-back (what was done with the stolen key) is not done again, so a record
+deleted with a stolen key and put back stays put back; one the holder made before the copy was
+taken is still done again (a grant the holder narrowed stays narrowed, fail closed). A restore into service (`--replace`) without the bucket's lines is refused;
 `--without-deletions` exists only for a bucket that is gone (numbers are then given out again
 from the backup's, and a later restore can't tell those apart from the lost ones: restore again
 with the bucket as soon as it is back).
@@ -306,7 +308,8 @@ with the bucket as soon as it is back).
 Retention: a line is pruned 30 days after it was written, and never before it has been sent.
 In the bucket, each batch and each marker is removed by the lifecycle rule about 181 days after
 its own upload. A restore needs only the batches sent after its backup, which are younger than
-the backup, and the newest marker, which is never older than a day; so an old backup still
+the backup, and the newest marker, which is about a day old while backups run (the highest number
+counts, not the newest date); so an old backup still
 restores after its own last batch has expired.
 
 Not covered, and undone by a restore like any other change since the backup:

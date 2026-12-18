@@ -180,8 +180,10 @@ const fromJson = (s) => {
 };
 
 /**
- * `onPutBack(table, row)` is told every row put back (deletion-log.js putBack): a delete of it
- * made with a stolen key is then not applied again if an older backup is ever restored.
+ * `onPutBack(table, row, since)` is told every row put back, with the deletion log's number when
+ * its copy was taken (deletion-log.js putBack): a delete or narrowing of it made after the copy
+ * (with a stolen key) is then not applied again if an older backup is ever restored; one made
+ * before the copy (the holder's own) still is.
  */
 const createRestore = (db, { onPutBack = () => {} } = {}) => {
   const tableNames = () => new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => t.name));
@@ -225,7 +227,7 @@ const createRestore = (db, { onPutBack = () => {} } = {}) => {
    * `before(tbl, row)` is told every row now naming X (as it is, before anything changes);
    * `removed(tbl, row)` every row removed. Answers the counts and the rows that couldn't go back.
    */
-  const restore = ({ X, Y, copies, before = () => {}, removed = () => {}, reserve = () => {}, unreserve = () => {} }) => {
+  const restore = ({ X, Y, copies, since = 0, before = () => {}, removed = () => {}, reserve = () => {}, unreserve = () => {} }) => {
     const byTbl = new Map();
     for (const { tbl, row } of copies) {
       if (!row || !OWNERSHIP[tbl] || (OWNERSHIP[tbl].kind === 'follow' && !OWNERSHIP[tbl].onlyCopiedFollow)) continue;
@@ -299,7 +301,7 @@ const createRestore = (db, { onPutBack = () => {} } = {}) => {
         .run(...set.map((c) => row[c] ?? null), ...keyVals(o, row));
       // A grant put back to what the holder shared (a leaver may have narrowed it): a put-back too,
       // so a restore doesn't remove it again for the leaver's narrowing (deletion-log.js).
-      if (t === 'disclosure_grants') onPutBack(t, row);
+      if (t === 'disclosure_grants') onPutBack(t, row, since);
     }
     plan.insert.sort((a, b) => (INSERT_FIRST.includes(b.t) ? 1 : 0) - (INSERT_FIRST.includes(a.t) ? 1 : 0));
     let restored = plan.update.length;
@@ -316,7 +318,7 @@ const createRestore = (db, { onPutBack = () => {} } = {}) => {
       const use = cols.filter((c) => row[c] !== undefined);
       try {
         db.prepare(`INSERT INTO ${t} (${use.join(', ')}) VALUES (${use.map(() => '?').join(', ')})`).run(...use.map((c) => row[c]));
-        onPutBack(t, row);
+        onPutBack(t, row, since);
         if (RESERVE_IDS_OF.includes(t)) unreserve(t, row.id);
         restored++;
       } catch (e) {
@@ -352,7 +354,7 @@ const createRestore = (db, { onPutBack = () => {} } = {}) => {
    * ninth review KH9-3, a copy put back over a tombstone was refused on the holder's next save,
    * and the site then removed it from the device), or 'failed'.
    */
-  const putBackOne = (tbl, row) => {
+  const putBackOne = (tbl, row, since = 0) => {
     const o = OWNERSHIP[tbl];
     if (!o || o.kind === 'follow' || !row) return { ok: false, code: 'failed', reason: 'not a table copies go back to' };
     if (db.prepare(`SELECT 1 FROM ${tbl} WHERE ${whereKey(o)}`).get(...keyVals(o, row))) return { ok: false, code: 'still-taken', reason: 'its key is still taken by another row' };
@@ -363,7 +365,7 @@ const createRestore = (db, { onPutBack = () => {} } = {}) => {
     const cols = columnsOf(tbl).filter((c) => row[c] !== undefined);
     try {
       db.prepare(`INSERT INTO ${tbl} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...cols.map((c) => row[c]));
-      onPutBack(tbl, row);
+      onPutBack(tbl, row, since);
       return { ok: true };
     } catch (e) {
       return { ok: false, code: 'failed', reason: String(e?.message ?? e).slice(0, 200) };
