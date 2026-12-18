@@ -150,7 +150,16 @@ migrateHolderKeys(db);
 // fingerprint-holders.js. Made, and backfilled once, before anything is stored.
 setupFingerprintHolders(db, asStoredKey);
 const firstHolderOf = db.prepare('SELECT holder_key, first_at FROM fingerprint_holders WHERE fingerprint = ?');
-const holderMove = createHolderMove(db);
+// What people deleted, kept so a restored backup can't bring it back (deletion-log.js): every
+// delete below notes itself here in its own transaction, backup.mjs sends the notes off-site,
+// restore.mjs brings them back with a backup, and they are applied again before the registry
+// answers anything (the end of this file). A change of keys' put-backs are logged here too. The lab-result folder is the one lab results use.
+const { setupDeletionLog, labFileRemover } = require('./deletion-log.js');
+const LAB_RESULTS_DIR = DB_PATH === ':memory:'
+  ? null
+  : process.env.LAB_RESULTS_DIR || require('node:path').join(require('node:path').dirname(DB_PATH), 'lab-results');
+const deletions = setupDeletionLog(db, { now: () => now(), removeLabFile: labFileRemover(LAB_RESULTS_DIR) });
+const holderMove = createHolderMove(db, { deletions });
 // What a change of keys keeps only for a while (staged boxes, snapshots, quarantine) goes when its
 // time is up, whether or not anyone changes keys again (holder-move.js sweep).
 try { holderMove.sweep(); } catch (e) { console.error('holder move sweep failed:', e.message); }
@@ -162,15 +171,6 @@ const { setupTombstones } = require('./tombstones.js');
 // worked out here from the exact deletion time; the page is told only the day (/verify/:id).
 const DELETION_ORDER_WINDOW_MS = 5 * 60_000 + 60_000;
 const tombstones = setupTombstones(db);
-// What people deleted, kept so a restored backup can't bring it back (deletion-log.js): every
-// delete below notes itself here in its own transaction, backup.mjs sends the notes off-site,
-// restore.mjs brings them back with a backup, and they are applied again before the registry
-// answers anything (the end of this file). The lab-result folder is the one lab results use.
-const { setupDeletionLog, labFileRemover } = require('./deletion-log.js');
-const LAB_RESULTS_DIR = DB_PATH === ':memory:'
-  ? null
-  : process.env.LAB_RESULTS_DIR || require('node:path').join(require('node:path').dirname(DB_PATH), 'lab-results');
-const deletions = setupDeletionLog(db, { now: () => now(), removeLabFile: labFileRemover(LAB_RESULTS_DIR) });
 /**
  * The same conversion, on a timer, without the file rebuild (round 2). Rows written in
  * plain text by older code after this one started (a deploy overlap, a rollback) are also
@@ -2236,6 +2236,18 @@ const unshareable = (ids, recordId, holder) => {
 // what the holder's browser read from the record for the keys being granted; they are
 // published as sent, and answered only while forFingerprint is the record's current
 // fingerprint (dropStale above).
+/**
+ * Whether a grant shares less than the one it replaces: a key it had is gone, a value it
+ * published is different or gone, or it is read from another version of the record.
+ */
+const narrows = (before, show, values, forFingerprint) => {
+  const oldShow = parsedOr(before.show, []);
+  const oldValues = parsedOr(before.grant_values, null) ?? {};
+  if (Array.isArray(oldShow) && oldShow.some((k) => !show.includes(toCurrent(k)))) return true;
+  if ((before.for_fingerprint ?? null) !== (forFingerprint ?? null)) return true;
+  return Object.keys(oldValues).some((k) => JSON.stringify(oldValues[k]) !== JSON.stringify(values?.[k]));
+};
+
 app.put('/api/records/:id/disclosure', (req, res) => {
   const holder = storedKeyOf(req);
   if (!holder) return res.status(401).json({ error: 'holder key required' });
@@ -2268,10 +2280,18 @@ app.put('/api/records/:id/disclosure', (req, res) => {
   if (notShareable) return res.status(400).json({ error: notShareable });
   const granted = inOrder(grantedSet);
   const t = now();
-  db.prepare(`INSERT INTO disclosure_grants (record_id, holder_key, show, updated_at, grant_values, for_fingerprint) VALUES (?,?,?,?,?,?)
-              ON CONFLICT(record_id) DO UPDATE SET holder_key = excluded.holder_key, show = excluded.show,
-                updated_at = excluded.updated_at, grant_values = excluded.grant_values, for_fingerprint = excluded.for_fingerprint`)
-    .run(req.params.id, holder, JSON.stringify(granted), t, JSON.stringify(checked.values), forFingerprint);
+  db.transaction(() => {
+    const before = db.prepare('SELECT show, grant_values, for_fingerprint FROM disclosure_grants WHERE record_id = ?').get(req.params.id);
+    db.prepare(`INSERT INTO disclosure_grants (record_id, holder_key, show, updated_at, grant_values, for_fingerprint) VALUES (?,?,?,?,?,?)
+                ON CONFLICT(record_id) DO UPDATE SET holder_key = excluded.holder_key, show = excluded.show,
+                  updated_at = excluded.updated_at, grant_values = excluded.grant_values, for_fingerprint = excluded.for_fingerprint`)
+      .run(req.params.id, holder, JSON.stringify(granted), t, JSON.stringify(checked.values), forFingerprint);
+    // Sharing less than before (a key taken away, a shared value or the record it was read from
+    // changed): logged, so a restored backup can't publish again what the holder stopped sharing
+    // (deletion-log.js, kind "disclosure": the grant is removed, fail closed). Adding keys alone
+    // is not logged.
+    if (before && narrows(before, granted, checked.values, forFingerprint)) deletions.note('disclosure', { recordId: req.params.id });
+  })();
   res.json({ recordId: req.params.id, show: granted, forFingerprint, values: checked.values, updatedAt: new Date(t).toISOString() });
 });
 
@@ -4404,6 +4424,13 @@ app.post('/prove-requests/:id/close', (req, res) => {
   res.status(out.error ? (code ?? 400) : 200).json(out);
 });
 
+/** The checker clears an answer its own check refused (`txId`, close `token`): its place is free again. */
+app.post('/prove-requests/:id/refuse', (req, res) => {
+  if (!requireProve(res)) return;
+  const { code, ...out } = proveRequests.refuse(req.params.id, req.body || {});
+  res.status(out.error ? (code ?? 400) : 200).json(out);
+});
+
 // ---- license invites ----
 //
 // A mailbox between a license's issuer and licensee (lineage/license-invites.mjs): the
@@ -4772,9 +4799,11 @@ module.exports = { app, db, convertPlaintextNow, setLabDomainOptions, relookLabD
 // loudly and left for the next start.
 {
   const r = deletions.applyPending();
-  if (r.applied) console.log(`deletions applied again after a restore: ${r.applied}`);
+  if (r.applied || r.skipped) console.log(`deletions applied again after a restore: ${r.applied} (${r.skipped} not, put back later)`);
   if (r.failed.length) console.error(`DELETIONS NOT YET APPLIED: ${r.failed.length} (tried again once everything has loaded)`);
-  deletions.prune();
+  deletions.prune({ force: true });
+  // Sent-and-applied rows older than 30 days go, hourly (never one still to send).
+  setInterval(() => { try { deletions.prune(); } catch (e) { console.error('deletion log prune failed:', e.message); } }, 60 * 60_000).unref();
 }
 
 if (require.main === module) {

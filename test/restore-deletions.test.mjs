@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { generateX25519Identity, identityToRecipient, Encrypter } from 'age-encryption';
+import { generateX25519Identity, identityToRecipient, Encrypter, Decrypter } from 'age-encryption';
 import { untilReady, waitFor, testBody } from './helpers.mjs';
 
 const require = createRequire(import.meta.url);
@@ -28,6 +28,8 @@ const SERVER = fileURLToPath(new URL('../server.js', import.meta.url));
 const OPERATOR = 'restore-deletions-operator-token-0123456789abcdef';
 
 let dir, bucket, identity, recipient, app, base, server, restore, carryDeletions;
+/** Shared by the tests below, in order: the first backup, a later one, and the records. */
+const run = {};
 const objects = new Map();
 
 before(async () => {
@@ -116,6 +118,7 @@ const startOn = (file) => {
       licenses: ids('SELECT id FROM licenses'),
       recordTombstones: db.prepare('SELECT id, holder_key FROM record_tombstones ORDER BY id').all(),
       licenseTombstones: ids('SELECT id FROM license_tombstones'),
+      grants: Object.fromEntries(db.prepare('SELECT record_id, show FROM disclosure_grants').all().map((g) => [g.record_id, JSON.parse(g.show)])),
       pending: db.prepare('SELECT COUNT(*) FROM deletion_log WHERE applied_at IS NULL').pluck().get(),
     }));
     process.exit(0);
@@ -127,41 +130,68 @@ const startOn = (file) => {
   return JSON.parse(out.stdout.split('@@STATE@@').pop());
 };
 
-test('deleted after the backup, deleted again after the restore: records, licences, and ids never seen by the backup', async () => {
+const DEL = 'veilcore-registry/mainnet/deletions/';
+const stamp = (t) => new Date(t).toISOString().replace(/[:.]/g, '-');
+const batchNames = () => [...objects.keys()].filter((k) => k.startsWith(DEL));
+const topNumber = () => Math.max(...batchNames().map((n) => Number(/\.s\d+-(\d+)\./.exec(n)[1])));
+const sent = async () => waitFor('deletions sent', async () => (await call('GET', '/admin/backup', undefined, undefined, operator)).json.deletionsWaiting === 0);
+const backupNow = async () => {
+  const made = await call('POST', '/admin/backup', undefined, undefined, operator);
+  assert.equal(made.status, 200, JSON.stringify(made.json));
+  return made.json.object;
+};
+/** Something sealed to the backup key (or another), as a batch named for number n at time t. */
+const plant = async (n, t, text, to = recipient) => {
+  const e = new Encrypter();
+  e.addRecipient(to);
+  const name = `${DEL}${stamp(t)}.key-abc000000000.s${n}-${n}.${hex(6)}.age`;
+  objects.set(name, Buffer.from(await e.encrypt(text)));
+  return name;
+};
+
+test('deleted after the backup, deleted again after the restore: records, licences, a narrowed grant, and ids never seen by the backup', async () => {
   const holder = hex();
   const [r1, r2, r3] = [recordId(), recordId(), recordId()];
+  Object.assign(run, { holder, r1, r2, r3 });
   const dated = await call('PUT', '/api/records/dating', holder, [r1, r2, r3].map((id) => ({ id, recordFingerprint: hex() })));
   assert.equal(dated.json.ok, true, JSON.stringify(dated.json));
   const { vaultKeyFor, sealForTest } = await import('./helpers.mjs');
   const lic = (id) => sealForTest({ id, recordId: r2, licensee: 'Grower G', terms: {} }, vaultKeyFor(holder), 'licenses');
   assert.equal((await call('PUT', '/api/licenses', holder, [lic('LIC-A'), lic('LIC-B')])).json.ok, true);
+  const grant = async (id, show) => {
+    const r = await call('PUT', `/api/records/${id}/disclosure`, holder, { show });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+  };
+  await grant(r2, ['existence', 'descent-clean']);
+  await grant(r3, ['existence']);
 
   // The day's backup.
-  const made = await call('POST', '/admin/backup', undefined, undefined, operator);
-  assert.equal(made.status, 200, JSON.stringify(made.json));
-  const object = made.json.object;
+  run.object = await backupNow();
 
-  // After it: one record and one licence deleted; one record made and deleted.
+  // After it: one record and one licence deleted; one record made and deleted; r2 shares less
+  // (logged), r3 shares more (not logged).
   assert.deepEqual((await call('DELETE', '/api/records', holder, { ids: [r1] })).json.removed, [r1]);
   assert.deepEqual((await call('DELETE', '/api/licenses', holder, { ids: ['LIC-A'] })).json.removed, ['LIC-A']);
   const late = recordId();
   assert.equal((await call('PUT', '/api/records/dating', holder, [{ id: late, recordFingerprint: hex() }])).json.ok, true);
   assert.deepEqual((await call('DELETE', '/api/records', holder, { ids: [late] })).json.removed, [late]);
+  await grant(r2, ['existence']);
+  await grant(r3, ['existence', 'descent-clean']);
 
   // They reach the bucket by themselves, within seconds, sealed (no id readable there).
-  await waitFor('deletions sent', async () => (await call('GET', '/admin/backup', undefined, undefined, operator)).json.deletionsWaiting === 0);
-  const batches = [...objects.keys()].filter((k) => k.startsWith('veilcore-registry/mainnet/deletions/'));
-  assert.ok(batches.length >= 1);
-  for (const k of batches) assert.equal(objects.get(k).includes(Buffer.from(r1)), false);
+  await sent();
+  assert.ok(batchNames().length >= 1);
+  for (const k of batchNames()) assert.equal(objects.get(k).includes(Buffer.from(r1)), false);
   assert.equal((await call('GET', '/alerts')).json.problems.includes('deletions-behind'), false);
 
   // The volume is lost: the backup is put back into a new file. It holds the deleted rows again.
   const restored = join(dir, 'restored.db');
-  const out = await restore({ from: { object }, to: restored, env: restoreEnv(), ...quiet });
-  assert.equal(out.deletions.fromBucket, 3, 'r1, LIC-A and the late record');
+  const out = await restore({ from: { object: run.object }, to: restored, env: restoreEnv(), ...quiet });
+  assert.equal(out.deletions.fromBucket, 4, 'r1, LIC-A, the late record, and r2\'s narrower grant');
   const before = new Database(restored, { readonly: true });
   assert.ok(before.prepare('SELECT 1 FROM records WHERE id = ?').get(r1), 'the backup brought the deleted record back');
   assert.ok(before.prepare('SELECT 1 FROM licenses WHERE id = ?').get('LIC-A'));
+  assert.deepEqual(JSON.parse(before.prepare('SELECT show FROM disclosure_grants WHERE record_id = ?').get(r2).show), ['existence', 'descent-clean']);
   before.close();
 
   // Started on it, the registry deletes them again before anything else.
@@ -169,50 +199,79 @@ test('deleted after the backup, deleted again after the restore: records, licenc
   assert.deepEqual(now.records, [r2, r3].sort());
   assert.deepEqual(now.licenses, ['LIC-B']);
   assert.deepEqual(now.licenseTombstones, ['LIC-A']);
+  assert.equal(now.grants[r2], undefined, 'what r2 stopped sharing is not shared again: its grant is gone (fail closed)');
+  assert.deepEqual(now.grants[r3], ['existence'], 'a widening after the backup is simply lost, as any change since is');
   const tomb = Object.fromEntries(now.recordTombstones.map((t) => [t.id, t.holder_key]));
   assert.match(tomb[r1], /^h1:[0-9a-f]{64}$/, 'the tombstone made again from the row that came back');
   assert.equal(tomb[late], 'h1:none', 'a record the backup never saw: its id is still refused');
   assert.equal(now.pending, 0);
   // A second start changes nothing.
   assert.deepEqual(startOn(restored), now);
+
+  // A later backup (it knows deletions were sent), then one more delete.
+  run.object2 = await backupNow();
+  assert.deepEqual((await call('DELETE', '/api/records', holder, { ids: [r3] })).json.removed, [r3]);
+  await sent();
 });
 
-test('a batch not signed with the database\'s key stops the restore; it can be left out only on purpose', async () => {
-  const object = [...objects.keys()].find((k) => k.endsWith('.sqlite.gz.age'));
-  // Anyone with the bucket's upload key and the public key could seal a batch: it is not signed with the database's key.
-  const e = new Encrypter();
-  e.addRecipient(recipient);
-  const forged = batchText(randomBytes(32), [{ e: hex(16), k: 'license', r: { id: 'LIC-B' }, at: Date.now() }]);
-  const name = `veilcore-registry/mainnet/deletions/${new Date().toISOString().replace(/[:.]/g, '-')}.key-forged000000.aaaa.age`;
-  objects.set(name, Buffer.from(await e.encrypt(forged)));
+test('none may be missing: a wrong folder, or a gap in the numbers, stops the restore', async () => {
+  const file = join(dir, 'b2.age');
+  writeFileSync(file, objects.get(run.object2));
+  await assert.rejects(
+    restore({ from: { file }, to: join(dir, 'w1.db'), deletionsFrom: 'veilcore-registry/testnet', env: restoreEnv(), ...quiet }),
+    /holds no batch with deletion number \d+, which this backup says was sent/,
+  );
+  const ok = await restore({ from: { file }, to: join(dir, 'w2.db'), deletionsFrom: 'veilcore-registry/mainnet', env: restoreEnv(), ...quiet });
+  assert.equal(ok.deletions.fromBucket, 1, 'only the delete after the later backup');
+  assert.deepEqual(startOn(join(dir, 'w2.db')).records, [run.r2]);
+
+  // A batch gone from the middle: the numbers have a gap.
+  const first = batchNames().find((n) => /\.s1-/.test(n));
+  const bytes = objects.get(first);
+  objects.delete(first);
   try {
-    await assert.rejects(restore({ from: { object }, to: join(dir, 'r2.db'), env: restoreEnv(), ...quiet }), /not signed with this database's key/);
+    await assert.rejects(restore({ from: { object: run.object }, to: join(dir, 'w3.db'), env: restoreEnv(), ...quiet }), /missing deletion numbers 1 to/);
+  } finally {
+    objects.set(first, bytes);
+  }
+});
+
+test('a batch not signed with the database\'s key stops the restore unless it predates the backup; it can be left out only on purpose', async () => {
+  const forged = batchText(randomBytes(32), [{ e: hex(16), s: topNumber() + 1, k: 'license', r: { id: 'LIC-B' }, at: Date.now() }]);
+  const name = await plant(topNumber() + 1, Date.now(), forged);
+  try {
+    await assert.rejects(restore({ from: { object: run.object }, to: join(dir, 'r2.db'), env: restoreEnv(), ...quiet }), /not signed with this database's key.*someone other than the registry/);
     assert.equal(existsSync(join(dir, 'r2.db')), false);
-    const out = await restore({ from: { object }, to: join(dir, 'r3.db'), env: restoreEnv(), skipUncheckedDeletions: true, ...quiet });
+    const out = await restore({ from: { object: run.object }, to: join(dir, 'r3.db'), env: restoreEnv(), skipUncheckedDeletions: true, ...quiet });
     assert.equal(out.deletions.unchecked, 1);
     assert.deepEqual(startOn(join(dir, 'r3.db')).licenses, ['LIC-B'], 'the forged deletion was not applied');
   } finally {
     objects.delete(name);
   }
+  // The same forged batch dated before the backup: skipped, it can't hold anything the backup lacks.
+  const old = await plant(topNumber() + 1, stampTime(run.object) - 60_000, forged);
+  try {
+    const out = await restore({ from: { object: run.object }, to: join(dir, 'r4.db'), env: restoreEnv(), ...quiet });
+    assert.equal(out.deletions.unchecked, 0);
+  } finally {
+    objects.delete(old);
+  }
 });
 
+function stampTime(name) {
+  const m = /(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/.exec(name);
+  return Date.parse(`${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`);
+}
+
 test('after the backup key changes, a batch sealed to the old key before the backup is not needed; one after it is', async () => {
-  const object = [...objects.keys()].find((k) => k.endsWith('.sqlite.gz.age'));
-  const backupAt = Date.parse(object.match(/(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/).slice(1).reduce((a, p, i) => a + (i === 0 ? p + 'T' : i < 3 ? p + ':' : i === 3 ? p + '.' : p + 'Z'), ''));
-  const gone = await generateX25519Identity();
-  const e = new Encrypter();
-  e.addRecipient(await identityToRecipient(gone));
-  const sealed = Buffer.from(await e.encrypt('{}'));
-  const stamp = (t) => new Date(t).toISOString().replace(/[:.]/g, '-');
-  const before = `veilcore-registry/mainnet/deletions/${stamp(backupAt - 60_000)}.key-abc000000000.bbbb.age`;
-  objects.set(before, sealed);
+  const gone = await identityToRecipient(await generateX25519Identity());
+  const before = await plant(topNumber() + 1, stampTime(run.object) - 60_000, '{}', gone);
   try {
-    const ok = await restore({ from: { object }, to: join(dir, 'k1.db'), env: restoreEnv(), ...quiet });
-    assert.equal(ok.deletions.fromBucket, 3);
-    const after = `veilcore-registry/mainnet/deletions/${stamp(Date.now() + 60_000)}.key-abc000000000.cccc.age`;
-    objects.set(after, sealed);
+    const ok = await restore({ from: { object: run.object }, to: join(dir, 'k1.db'), env: restoreEnv(), ...quiet });
+    assert.equal(ok.deletions.fromBucket, 5);
+    const after = await plant(topNumber() + 1, Date.now() + 60_000, '{}', gone);
     try {
-      await assert.rejects(restore({ from: { object }, to: join(dir, 'k2.db'), env: restoreEnv(), ...quiet }), /did not open \(sealed to key abc000000000/);
+      await assert.rejects(restore({ from: { object: run.object }, to: join(dir, 'k2.db'), env: restoreEnv(), ...quiet }), /did not open \(sealed to key abc000000000/);
     } finally {
       objects.delete(after);
     }
@@ -221,10 +280,37 @@ test('after the backup key changes, a batch sealed to the old key before the bac
   }
 });
 
+test('a backup from before deletions were logged: a plain message, and a newer backup\'s key checks the batches', async () => {
+  // Make one: the first backup, opened, with everything about the log taken out, sealed again under an older name.
+  const plain = join(dir, 'pre.db');
+  const d = new Decrypter();
+  d.addIdentity(identity);
+  const { gunzipSync } = await import('node:zlib');
+  writeFileSync(plain, gunzipSync(Buffer.from(await d.decrypt(new Uint8Array(objects.get(run.object))))));
+  const p = new Database(plain);
+  p.exec('DROP TABLE deletion_log; DROP TABLE deletion_log_meta;');
+  p.close();
+  const { sealFile } = await import('../backup.mjs');
+  const sealed = await sealFile(plain, recipient, `${plain}.age`);
+  const preName = `veilcore-registry/mainnet/${stamp(stampTime(run.object) - 3_600_000)}.key-abc000000000.sqlite.gz.age`;
+  const { readFileSync } = await import('node:fs');
+  objects.set(preName, readFileSync(sealed.path));
+  try {
+    await assert.rejects(
+      restore({ from: { object: preName }, to: join(dir, 'p1.db'), env: restoreEnv(), ...quiet }),
+      /made before deletions were logged.*--deletions-key-from/,
+    );
+    const ok = await restore({ from: { object: preName }, to: join(dir, 'p2.db'), deletionsKeyFrom: run.object2, env: restoreEnv(), ...quiet });
+    assert.equal(ok.deletions.fromBucket, 5);
+    assert.deepEqual(startOn(join(dir, 'p2.db')).records, [run.r2]);
+  } finally {
+    objects.delete(preName);
+  }
+});
+
 test('into service, a restore must bring the deletions: from the bucket, or refused unless told to go without', async () => {
-  const object = [...objects.keys()].find((k) => k.endsWith('.sqlite.gz.age'));
   const file = join(dir, 'downloaded.age');
-  writeFileSync(file, objects.get(object));
+  writeFileSync(file, objects.get(run.object));
   const target = join(dir, 'service.db');
   writeFileSync(target, 'a damaged database');
   await assert.rejects(
@@ -232,19 +318,19 @@ test('into service, a restore must bring the deletions: from the bucket, or refu
     /must bring back what was deleted since the backup/,
   );
   const ok = await restore({ from: { file }, to: target, replace: true, deletionsFrom: 'veilcore-registry/mainnet', env: restoreEnv(), ...quiet });
-  assert.equal(ok.deletions.fromBucket, 3);
+  assert.equal(ok.deletions.fromBucket, 5);
   assert.equal(ok.deletions.oldUnreadable, true, 'the damaged file it replaced is said not to open');
 });
 
 test('the file being replaced gives up the deletions the bucket never got', async () => {
-  const object = [...objects.keys()].find((k) => k.endsWith('.sqlite.gz.age'));
   const part = join(dir, 'part.db');
-  await restore({ from: { object }, to: part, env: restoreEnv(), ...quiet });
+  await restore({ from: { object: run.object }, to: part, env: restoreEnv(), ...quiet });
   // The live file, with one more deletion that was never sent (the bucket was down).
   const old = join(dir, 'old.db');
   await require('../server.js').db.backup(old);
   const o = new Database(old);
-  o.prepare('INSERT INTO deletion_log (entry, kind, ref, at, shipped_at, applied_at) VALUES (?, ?, ?, ?, NULL, ?)').run(hex(16), 'license', '{"id":"LIC-B"}', Date.now(), Date.now());
+  o.prepare("INSERT INTO deletion_log (entry, seq, kind, ref, target, at, shipped_at, applied_at) VALUES (?, 9999, 'license', ?, ?, ?, NULL, ?)")
+    .run(hex(16), '{"id":"LIC-B"}', 'license:{"id":"LIC-B"}', Date.now(), Date.now());
   o.close();
   const fresh = join(dir, 'fresh.db');
   copyFileSync(part, fresh);

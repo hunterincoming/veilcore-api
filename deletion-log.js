@@ -3,16 +3,18 @@
 // The registry is one SQLite file. A backup is a copy of that file from up to a day before
 // (backup.mjs), and a restore puts such a copy back (restore.mjs). Whatever a person deleted
 // after that copy was made would come back with it: a record, an agreement, a lab report, a
-// way in to their account copy. Deletions are the one kind of change that must survive a
-// restore, so they are logged in a form that outlives the file:
+// way in to their account copy, a field they stopped sharing. So those changes are logged in a
+// form that outlives the file:
 //
-//   1. Every delete a person asks for writes a row here in the same transaction as the delete:
-//      a random entry id, the kind of thing, the ids that name it, and when. Never anything
-//      the thing held (no body, name, proof code or holder key).
+//   1. Every delete a person asks for, and every narrowing of what a record shares, writes a
+//      row here in the same transaction: a random entry id, a sequence number, the kind of
+//      thing, the ids that name it, and when. Never anything the thing held (no body, name,
+//      proof code, shared value or holder key).
 //   2. The off-site backup (backup.mjs) sends new rows to the backup bucket within seconds,
 //      under deletions/, sealed to the same public key as the backups and signed with a key
 //      kept in this database (so in every backup, never in the bucket by itself): someone
-//      with only the bucket's upload key can't slip in deletions of their own.
+//      with only the bucket's upload key can't slip in deletions of their own. Each batch's
+//      name says which sequence numbers it holds, so a restore can tell that none is missing.
 //   3. A restore (restore.mjs) copies into the restored file every row it lacks: from the
 //      bucket, checked against that signing key, and from the file it replaces if that still
 //      opens (rows the bucket hadn't received yet). They arrive marked not applied.
@@ -21,27 +23,46 @@
 //      changes nothing, so applying twice is safe.
 //
 // Which rows a restored file lacks is exact, not guessed from clocks: a row is written in the
-// same transaction as its delete, so a backup holds the row exactly when it holds the delete.
-// A delete that is not in the backup is applied again; one that is, is not, so something
-// deleted and later made again (the same notice posted again, say) is left alone.
+// same transaction as its change, so a backup holds the row exactly when it holds the change,
+// and the sequence number says which rows came after the last one the backup knew was sent.
+//
+// Put back (review of PR #22). The operator's reversal of a change of keys, and putting back a
+// kept copy, can put back a row someone deleted with a stolen key (holder-move-restore.js).
+// Each such row writes a "put-back" entry for its id, sent like the others; a delete is not
+// applied again when a later put-back names the same thing, so a restore of an older backup
+// does not delete the victim's record a second time.
 //
 // What this can't cover: a delete made in the seconds before the whole volume is lost, while
 // the bucket can't be reached, is in neither place. GET /admin/backup shows how many rows are
-// waiting to go and since when, and /alerts says `deletions-behind` after an hour.
+// waiting to go and since when, and /alerts says `deletions-behind` after an hour. Nor other
+// changes made after the backup (a key change, a closed prove request, a used invite link):
+// those are undone by a restore, as everything else written since is.
 //
 // SPDX-License-Identifier: Apache-2.0
 
-const { createHmac, randomBytes, timingSafeEqual } = require('node:crypto');
+const { createHash, createHmac, randomBytes, timingSafeEqual } = require('node:crypto');
 const { join } = require('node:path');
 const { rmSync } = require('node:fs');
 
-/** Rows are kept this long, then pruned: longer than any backup is kept (181 days). */
-const KEEP_MS = 400 * 86_400_000;
+/**
+ * Rows are kept this long once sent and applied, then pruned (review: 400 days was more than
+ * needed). A restore never needs them: what it lacks is found by sequence number, from the
+ * bucket, whose copies live as long as the backups do.
+ */
+const KEEP_MS = 30 * 86_400_000;
+/** Pruning runs at most this often (server.js calls it on a timer). */
+const PRUNE_EVERY_MS = 60 * 60_000;
 
 const HEX = (n) => new RegExp(`^[0-9a-f]{${n}}$`);
 const ANY_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const HEX64 = HEX(64);
 const LAB_ID = /^[A-Za-z0-9_-]{8,64}$/;
+const TYPES = { anyId: ANY_ID, labId: LAB_ID, hex32: HEX(32), hex64: HEX64 };
+/** Field types that may be logged as a hash when the id itself doesn't fit (never blocking the delete). */
+const HASHABLE = new Set(['anyId', 'labId']);
+
+/** An id that can't be logged as it is (too long, odd characters), as a one-way digest. */
+const idHash = (s) => createHash('sha256').update(`veilcore:deleted-id:v1:${s}`, 'utf8').digest('hex');
 
 /**
  * The holder of a tombstone made again for a row a restore didn't bring back: a stored-digest
@@ -53,13 +74,15 @@ const NO_HOLDER = 'h1:none';
 const tableExists = (db, name) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
 
 /**
- * What each kind is named by, and how it is deleted again. Each apply deletes by id alone,
- * whoever holds it now, and does what the live delete does beside the row itself.
+ * What each kind is named by (fields, each [name, type]), where a hashed id is looked up
+ * (resolve: field -> [table, column]), and how it is done again. Each apply works by id alone,
+ * whoever holds it now, and does what the live change does beside the row itself.
  */
 const KINDS = {
   /** DELETE /api/records: the record, its tombstone, timestamps, grant, notices, and a correction's link back. */
   record: {
-    ref: (r) => (typeof r?.id === 'string' && ANY_ID.test(r.id) ? { id: r.id } : null),
+    fields: [['id', 'anyId']],
+    resolve: { id: ['records', 'id'] },
     apply(db, { id }, at) {
       const row = tableExists(db, 'records') ? db.prepare('SELECT holder_key, body FROM records WHERE id = ?').get(id) : undefined;
       let fp = null;
@@ -97,7 +120,8 @@ const KINDS = {
   },
   /** DELETE /api/licenses: the licence and its tombstone. */
   license: {
-    ref: (r) => (typeof r?.id === 'string' && ANY_ID.test(r.id) ? { id: r.id } : null),
+    fields: [['id', 'anyId']],
+    resolve: { id: ['licenses', 'id'] },
     apply(db, { id }, at) {
       const row = tableExists(db, 'licenses') ? db.prepare('SELECT holder_key FROM licenses WHERE id = ?').get(id) : undefined;
       if (row) db.prepare('DELETE FROM licenses WHERE id = ?').run(id);
@@ -109,27 +133,35 @@ const KINDS = {
   },
   /** DELETE /api/records/:id/license-notices/:ref. */
   'license-notice': {
-    ref: (r) =>
-      typeof r?.recordId === 'string' && ANY_ID.test(r.recordId) && typeof r.ref === 'string' && HEX(32).test(r.ref)
-        ? { recordId: r.recordId, ref: r.ref }
-        : null,
+    fields: [['recordId', 'anyId'], ['ref', 'hex32']],
+    resolve: { recordId: ['license_notices', 'record_id'] },
     apply(db, { recordId, ref }) {
       if (tableExists(db, 'license_notices')) db.prepare('DELETE FROM license_notices WHERE record_id = ? AND ref = ?').run(recordId, ref);
     },
   },
+  /**
+   * PUT /api/records/:id/disclosure that stops sharing something (a key taken away, or a shared
+   * value changed). Done again it removes the record's grant altogether: fail closed. No values
+   * are logged, so the old ones can't be put back from here; the holder's app sends its grant
+   * again when it next compares (GET /api/disclosures).
+   */
+  disclosure: {
+    fields: [['recordId', 'anyId']],
+    resolve: { recordId: ['disclosure_grants', 'record_id'] },
+    apply(db, { recordId }) {
+      if (tableExists(db, 'disclosure_grants')) db.prepare('DELETE FROM disclosure_grants WHERE record_id = ?').run(recordId);
+    },
+  },
   /** DELETE /lineage/descent/:child: a parentage proposal withdrawn. */
   'descent-proposal': {
-    ref: (r) => (typeof r?.child === 'string' && HEX64.test(r.child) ? { child: r.child } : null),
+    fields: [['child', 'hex64']],
     apply(db, { child }) {
       if (tableExists(db, 'descent_proposals')) db.prepare('DELETE FROM descent_proposals WHERE child = ?').run(child);
     },
   },
   /** DELETE /lineage/obligations/:record: released by its beneficiary. */
   obligation: {
-    ref: (r) =>
-      [r?.record, r?.obligation, r?.beneficiaryId].every((v) => typeof v === 'string' && HEX64.test(v))
-        ? { record: r.record, obligation: r.obligation, beneficiaryId: r.beneficiaryId }
-        : null,
+    fields: [['record', 'hex64'], ['obligation', 'hex64'], ['beneficiaryId', 'hex64']],
     apply(db, { record, obligation, beneficiaryId }) {
       if (tableExists(db, 'obligations_v2')) {
         db.prepare('DELETE FROM obligations_v2 WHERE record = ? AND obligation = ? AND beneficiary_id = ?').run(record, obligation, beneficiaryId);
@@ -138,7 +170,9 @@ const KINDS = {
   },
   /** DELETE /transfers/:id/results/:resultId: removed by the sender, or withdrawn by the lab (its line stays). */
   'lab-result': {
-    ref: (r) => (typeof r?.id === 'string' && LAB_ID.test(r.id) ? { id: r.id, withdrawn: r.withdrawn === true } : null),
+    fields: [['id', 'labId']],
+    flags: ['withdrawn'],
+    resolve: { id: ['lab_results', 'id'] },
     apply(db, { id, withdrawn }, at, ctx) {
       if (tableExists(db, 'lab_results')) {
         if (withdrawn) db.prepare('UPDATE lab_results SET withdrawn_at = ? WHERE id = ? AND withdrawn_at IS NULL').run(at, id);
@@ -149,7 +183,8 @@ const KINDS = {
   },
   /** DELETE of the account copy: the copy and every way in. */
   'account-copy': {
-    ref: (r) => (typeof r?.id === 'string' && ANY_ID.test(r.id) ? { id: r.id } : null),
+    fields: [['id', 'anyId']],
+    resolve: { id: ['account_copies', 'copy_id'] },
     apply(db, { id }) {
       if (tableExists(db, 'account_slots')) db.prepare('DELETE FROM account_slots WHERE copy_id = ?').run(id);
       if (tableExists(db, 'account_copies')) db.prepare('DELETE FROM account_copies WHERE copy_id = ?').run(id);
@@ -157,18 +192,71 @@ const KINDS = {
   },
   /** One way in to the account copy, removed. */
   'account-slot': {
-    ref: (r) => (typeof r?.id === 'string' && ANY_ID.test(r.id) ? { id: r.id } : null),
+    fields: [['id', 'anyId']],
+    resolve: { id: ['account_slots', 'slot_id'] },
     apply(db, { id }) {
       if (tableExists(db, 'account_slots')) db.prepare('DELETE FROM account_slots WHERE slot_id = ?').run(id);
     },
   },
   /** A passkey copy of a backup, deleted. */
   'passkey-vault': {
-    ref: (r) => (typeof r?.id === 'string' && ANY_ID.test(r.id) ? { id: r.id } : null),
+    fields: [['id', 'anyId']],
+    resolve: { id: ['passkey_vaults', 'vault_id'] },
     apply(db, { id }) {
       if (tableExists(db, 'passkey_vaults')) db.prepare('DELETE FROM passkey_vaults WHERE vault_id = ?').run(id);
     },
   },
+};
+
+/**
+ * A ref, checked and in a fixed shape (so two refs to the same thing are the same text). Each
+ * field is the id itself, or (`<name>Hash`, 64 hex) its digest. With `hashOdd`, an id that
+ * doesn't fit is logged as its digest instead of refusing (note(): a delete is never blocked).
+ */
+const refFor = (kind, r, { hashOdd = false } = {}) => {
+  const k = KINDS[kind];
+  if (!k || !r || typeof r !== 'object') return null;
+  const out = {};
+  for (const [name, type] of k.fields) {
+    const v = r[name];
+    if (typeof v === 'string' && TYPES[type].test(v)) out[name] = v;
+    else if (hashOdd && HASHABLE.has(type) && typeof v === 'string' && v.length > 0) out[`${name}Hash`] = idHash(v);
+    else if (HASHABLE.has(type) && typeof r[`${name}Hash`] === 'string' && HEX64.test(r[`${name}Hash`])) out[`${name}Hash`] = r[`${name}Hash`];
+    else return null;
+  }
+  for (const f of k.flags ?? []) out[f] = r[f] === true;
+  return out;
+};
+
+/** What a ref is about, as one text: put-backs and deletes of the same thing compare equal. */
+const targetOf = (kind, ref) => `${kind}:${JSON.stringify(ref)}`;
+
+/** A put-back entry's ref: { k, r } naming the thing put back. */
+const putBackRef = (r) => {
+  if (!r || typeof r.k !== 'string' || r.k === 'put-back' || !KINDS[r.k]) return null;
+  const inner = refFor(r.k, r.r);
+  return inner ? { k: r.k, r: inner } : null;
+};
+
+/** Any kind's ref, the put-back kind included. */
+const anyRef = (kind, r, opts) => (kind === 'put-back' ? putBackRef(r) : refFor(kind, r, opts));
+/** The target of an entry: for a put-back, the thing it put back. */
+const entryTarget = (kind, ref) => (kind === 'put-back' ? targetOf(ref.k, ref.r) : targetOf(kind, ref));
+
+/**
+ * The rows a change of keys' reversal or an operator's put-back can put back, as the entry that
+ * names each (holder-move-restore.js calls it). Null for a table with no matching kind.
+ */
+const putBackFor = (table, row) => {
+  if (!row) return null;
+  const m = {
+    records: () => ({ k: 'record', r: { id: row.id } }),
+    licenses: () => ({ k: 'license', r: { id: row.id } }),
+    license_notices: () => ({ k: 'license-notice', r: { recordId: row.record_id, ref: row.ref } }),
+    disclosure_grants: () => ({ k: 'disclosure', r: { recordId: row.record_id } }),
+    obligations_v2: () => ({ k: 'obligation', r: { record: row.record, obligation: row.obligation, beneficiaryId: row.beneficiary_id } }),
+  }[table];
+  return m ? m() : null;
 };
 
 /** The tables. Safe to call on any registry database, including a restored one being prepared. */
@@ -176,12 +264,16 @@ const ensureDeletionLog = (db) => {
   db.exec(`
     CREATE TABLE IF NOT EXISTS deletion_log (
       entry      TEXT PRIMARY KEY,
+      seq        INTEGER NOT NULL,
       kind       TEXT NOT NULL,
       ref        TEXT NOT NULL,
+      target     TEXT NOT NULL,
       at         INTEGER NOT NULL,
       shipped_at INTEGER,
       applied_at INTEGER
     );
+    CREATE INDEX IF NOT EXISTS deletion_log_seq ON deletion_log(seq);
+    CREATE INDEX IF NOT EXISTS deletion_log_target ON deletion_log(target, seq);
     CREATE INDEX IF NOT EXISTS deletion_log_unshipped ON deletion_log(shipped_at) WHERE shipped_at IS NULL;
     CREATE INDEX IF NOT EXISTS deletion_log_pending ON deletion_log(applied_at) WHERE applied_at IS NULL;
     CREATE TABLE IF NOT EXISTS deletion_log_meta (
@@ -191,80 +283,109 @@ const ensureDeletionLog = (db) => {
   `);
 };
 
-const meta = (db, key) => db.prepare('SELECT value FROM deletion_log_meta WHERE key = ?').get(key)?.value;
+const meta = (db, key) => (tableExists(db, 'deletion_log_meta') ? db.prepare('SELECT value FROM deletion_log_meta WHERE key = ?').get(key)?.value : undefined);
+const metaInt = (db, key) => {
+  const n = Number(meta(db, key));
+  return Number.isSafeInteger(n) ? n : 0;
+};
+/** Raise a counter in the meta table to at least `n` (never lowers it). */
+const raiseMeta = (db, key, n) =>
+  db.prepare(
+    `INSERT INTO deletion_log_meta (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))`,
+  ).run(key, String(n));
 
 /**
  * The key the bucket's copies are signed with: made once, kept in this database, so in every
  * backup and nowhere else. Undefined in a database that has none (one from before this).
  */
 const signingKeyOf = (db) => {
-  if (!tableExists(db, 'deletion_log_meta')) return undefined;
   const v = meta(db, 'signing_key');
   return typeof v === 'string' && HEX64.test(v) ? Buffer.from(v, 'hex') : undefined;
 };
 
-/** Rows older than this were pruned from this database (they predate anything a backup could need). */
-const prunedBeforeOf = (db) => {
-  if (!tableExists(db, 'deletion_log_meta')) return 0;
-  const n = Number(meta(db, 'pruned_before'));
-  return Number.isSafeInteger(n) ? n : 0;
+/**
+ * The highest sequence number this database knows reached the bucket: every number up to it was
+ * logged before this copy was taken, so a restore needs only the batches after it. 0 if none.
+ */
+const lastShippedOf = (db) => metaInt(db, 'last_shipped_seq');
+
+/** One entry as it goes to the bucket: { e, s, k, r, at }. */
+const entryOf = (row) => ({ e: row.entry, s: row.seq, k: row.kind, r: JSON.parse(row.ref), at: row.at });
+
+/** A batch's signature: HMAC-SHA-256 over its numbers and entries as sent. */
+const signBatch = (key, from, to, entries) =>
+  createHmac('sha256', key).update(`veilcore/deletions/v2\n${from}\n${to}\n${JSON.stringify(entries)}`).digest('hex');
+
+/** The text of one bucket object: its range of sequence numbers, the entries and their signature. */
+const batchText = (key, entries) => {
+  const seqs = entries.map((e) => e.s);
+  const from = Math.min(...seqs);
+  const to = Math.max(...seqs);
+  return JSON.stringify({ v: 2, from, to, entries, sig: signBatch(key, from, to, entries) });
 };
 
-/** One entry as it goes to the bucket: { e, k, r, at }. */
-const entryOf = (row) => ({ e: row.entry, k: row.kind, r: JSON.parse(row.ref), at: row.at });
-
-/** A batch's signature: HMAC-SHA-256 over the entries as sent. */
-const signEntries = (key, entries) => createHmac('sha256', key).update(`veilcore/deletions/v1\n${JSON.stringify(entries)}`).digest('hex');
-
-/** The text of one bucket object: the entries and their signature. */
-const batchText = (key, entries) => JSON.stringify({ v: 1, entries, sig: signEntries(key, entries) });
-
 /**
- * Read one bucket object's text: its entries if it is well formed and signed with `key`,
- * otherwise { error }. Never throws.
+ * Read one bucket object's text: { entries, from, to } if it is well formed and signed with one
+ * of `keys`, otherwise { error, noKey? }. Never throws.
  */
-const readBatch = (text, key) => {
+const readBatch = (text, keys) => {
+  const list = (Array.isArray(keys) ? keys : [keys]).filter(Boolean);
   let b;
   try {
     b = JSON.parse(text);
   } catch {
     return { error: 'not JSON' };
   }
-  if (!b || b.v !== 1 || !Array.isArray(b.entries) || typeof b.sig !== 'string' || !HEX64.test(b.sig)) return { error: 'not a deletions batch' };
-  if (!key) return { error: 'the restored database has no signing key to check it with' };
-  const want = Buffer.from(signEntries(key, b.entries), 'hex');
-  if (!timingSafeEqual(want, Buffer.from(b.sig, 'hex'))) return { error: 'signature does not match' };
-  return { entries: b.entries };
+  if (!b || b.v !== 2 || !Array.isArray(b.entries) || !Number.isSafeInteger(b.from) || !Number.isSafeInteger(b.to) ||
+    typeof b.sig !== 'string' || !HEX64.test(b.sig)) {
+    return { error: 'not a deletions batch' };
+  }
+  if (!list.length) return { error: 'the restored database has no signing key to check it with', noKey: true };
+  const ok = list.some((key) => timingSafeEqual(Buffer.from(signBatch(key, b.from, b.to, b.entries), 'hex'), Buffer.from(b.sig, 'hex')));
+  if (!ok) return { error: 'signature does not match' };
+  if (b.entries.some((e) => !Number.isSafeInteger(e?.s) || e.s < b.from || e.s > b.to)) return { error: 'an entry is outside the batch’s numbers' };
+  return { entries: b.entries, from: b.from, to: b.to };
 };
 
 /** A well-formed entry, normalised; null otherwise. */
 const cleanEntry = (x) => {
-  if (!x || typeof x.e !== 'string' || !HEX(32).test(x.e) || !Number.isSafeInteger(x.at)) return null;
-  const kind = KINDS[x.k];
-  const ref = kind?.ref(x.r);
-  return ref ? { entry: x.e, kind: x.k, ref, at: x.at } : null;
+  if (!x || typeof x.e !== 'string' || !HEX(32).test(x.e) || !Number.isSafeInteger(x.at) || !Number.isSafeInteger(x.s) || x.s < 1) return null;
+  if (x.k !== 'put-back' && !KINDS[x.k]) return null;
+  const ref = anyRef(x.k, x.r);
+  return ref ? { entry: x.e, seq: x.s, kind: x.k, ref, at: x.at } : null;
 };
 
 /**
- * Put entries into a (restored) database as not yet applied. Skips ones it has (by entry
- * id) and ones older than what it keeps (it held them once and pruned them). Returns how
- * many were added. Used by restore.mjs on the file before it goes live.
+ * Put entries into a (restored) database as not yet applied. Skips ones it has (by entry id)
+ * and ones numbered at or below the last number it knows was sent (logged before it was copied,
+ * so already in it, or pruned from it long ago). Returns how many were added. Used by
+ * restore.mjs on the file before it goes live.
  */
 const importEntries = (db, entries) => {
   ensureDeletionLog(db);
-  const floor = prunedBeforeOf(db);
+  const floor = lastShippedOf(db);
   const put = db.prepare(
-    'INSERT INTO deletion_log (entry, kind, ref, at, shipped_at, applied_at) VALUES (?, ?, ?, ?, ?, NULL) ON CONFLICT(entry) DO NOTHING',
+    `INSERT INTO deletion_log (entry, seq, kind, ref, target, at, shipped_at, applied_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, NULL) ON CONFLICT(entry) DO NOTHING`,
   );
   let added = 0;
   db.transaction(() => {
+    let top = 0;
+    let shippedTop = 0;
     for (const raw of entries) {
       const x = cleanEntry(raw);
-      if (!x || x.at < floor) continue;
-      // From the bucket it has been shipped already; from the replaced file maybe not, and the
-      // next shipping run sends it (again is harmless: entries are deduplicated by id).
-      added += put.run(x.entry, x.kind, JSON.stringify(x.ref), x.at, raw.shipped === true ? x.at : null).changes;
+      if (!x || x.seq <= floor) continue;
+      // From the bucket it has been sent already; from the replaced file maybe not, and the next
+      // sending run sends it (again is harmless: entries are deduplicated by id).
+      const n = put.run(x.entry, x.seq, x.kind, JSON.stringify(x.ref), entryTarget(x.kind, x.ref), x.at, raw.shipped === true ? x.at : null).changes;
+      added += n;
+      top = Math.max(top, x.seq);
+      if (raw.shipped === true) shippedTop = Math.max(shippedTop, x.seq);
     }
+    // Numbers given out from here on come after every number seen, so none is used twice.
+    if (top) raiseMeta(db, 'next_seq', top + 1);
+    if (shippedTop) raiseMeta(db, 'last_shipped_seq', shippedTop);
   })();
   return added;
 };
@@ -272,8 +393,41 @@ const importEntries = (db, entries) => {
 /** Every entry in a database file's log, for a restore to carry over from the file it replaces. */
 const entriesIn = (db) =>
   tableExists(db, 'deletion_log')
-    ? db.prepare('SELECT entry, kind, ref, at, shipped_at FROM deletion_log').all().map((r) => ({ ...entryOf(r), shipped: r.shipped_at !== null }))
+    ? db.prepare('SELECT entry, seq, kind, ref, at, shipped_at FROM deletion_log ORDER BY seq').all().map((r) => ({ ...entryOf(r), shipped: r.shipped_at !== null }))
     : [];
+
+/** Make the id-digest function available to SQL on this connection (for an id logged as a digest). */
+const withIdHash = (db) => {
+  try {
+    db.function('veilcore_id_hash', { deterministic: true }, (s) => (typeof s === 'string' ? idHash(s) : null));
+  } catch {
+    /* already there */
+  }
+};
+
+/**
+ * Apply one entry. A field logged as a digest is looked up first (its table, by the digest of
+ * each id there); one that matches nothing is skipped, as a delete of something already gone.
+ */
+const applyOne = (db, kind, ref, at, ctx) => {
+  const k = KINDS[kind];
+  const hashed = Object.keys(ref).filter((f) => f.endsWith('Hash'));
+  if (!hashed.length) return k.apply(db, ref, at, ctx);
+  withIdHash(db);
+  let refs = [{ ...ref }];
+  for (const hf of hashed) {
+    const field = hf.slice(0, -4);
+    const [table, column] = k.resolve?.[field] ?? [];
+    const found = table && tableExists(db, table)
+      ? db.prepare(`SELECT DISTINCT ${column} AS v FROM ${table} WHERE veilcore_id_hash(${column}) = ?`).pluck().all(ref[hf])
+      : [];
+    refs = refs.flatMap((r) => found.map((v) => {
+      const { [hf]: _drop, ...rest } = r;
+      return { ...rest, [field]: v };
+    }));
+  }
+  for (const r of refs) k.apply(db, r, at, ctx);
+};
 
 /**
  * The live log. `removeLabFile(id)` deletes a lab result's file (server.js knows the folder).
@@ -284,25 +438,50 @@ const setupDeletionLog = (db, { now = () => Date.now(), removeLabFile } = {}) =>
   if (!signingKeyOf(db)) {
     db.prepare("INSERT OR IGNORE INTO deletion_log_meta (key, value) VALUES ('signing_key', ?)").run(randomBytes(32).toString('hex'));
   }
-  const insert = db.prepare('INSERT INTO deletion_log (entry, kind, ref, at, shipped_at, applied_at) VALUES (?, ?, ?, ?, NULL, ?)');
+  db.prepare("INSERT OR IGNORE INTO deletion_log_meta (key, value) VALUES ('next_seq', '1')").run();
+  const insert = db.prepare(
+    `INSERT INTO deletion_log (entry, seq, kind, ref, target, at, shipped_at, applied_at)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+  );
+  const takeSeq = db.prepare(
+    "UPDATE deletion_log_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'next_seq' RETURNING CAST(value AS INTEGER) - 1 AS seq",
+  );
   const listeners = new Set();
   const ctx = { removeLabFile: removeLabFile ?? null };
+  const write = (kind, r) => {
+    const at = now();
+    db.transaction(() => {
+      const { seq } = takeSeq.get();
+      insert.run(randomBytes(16).toString('hex'), seq, kind, JSON.stringify(r), entryTarget(kind, r), at, at);
+    })();
+    for (const f of listeners) {
+      try { f(); } catch { /* a listener never stops a delete */ }
+    }
+  };
+  let lastPrune = -Infinity;
 
   return {
     KINDS: Object.keys(KINDS),
     /**
-     * Log one delete, already done. Call inside the delete's own transaction. Throws on an
-     * unknown kind or a malformed ref: a delete that can't be logged must not happen silently.
+     * Log one change, already done. Call inside the change's own transaction. An id that doesn't
+     * fit is logged as its digest, so a delete is never blocked by its id; only an unknown kind
+     * (a mistake in this code) throws.
      */
     note(kind, ref) {
-      const k = KINDS[kind];
-      const r = k?.ref(ref);
-      if (!r) throw new Error(`deletion log: bad ${kind} entry`);
-      const at = now();
-      insert.run(randomBytes(16).toString('hex'), kind, JSON.stringify(r), at, at);
-      for (const f of listeners) {
-        try { f(); } catch { /* a listener never stops a delete */ }
-      }
+      if (!KINDS[kind]) throw new Error(`deletion log: unknown kind ${kind}`);
+      const r = refFor(kind, ref, { hashOdd: true });
+      if (!r) throw new Error(`deletion log: ${kind} entry without its ids`);
+      write(kind, r);
+    },
+    /**
+     * Log that a row was put back (a reversal of a change of keys, an operator's put-back): an
+     * earlier delete of the same thing is then not applied again after a restore. A table with
+     * no matching kind is ignored.
+     */
+    putBack(table, row) {
+      const p = putBackFor(table, row);
+      const r = p && putBackRef({ k: p.k, r: refFor(p.k, p.r, { hashOdd: true }) });
+      if (r) write('put-back', r);
     },
     onNote(f) {
       listeners.add(f);
@@ -310,64 +489,76 @@ const setupDeletionLog = (db, { now = () => Date.now(), removeLabFile } = {}) =>
     },
 
     /**
-     * Apply every row not applied yet (after a restore), oldest first, each in its own
-     * transaction. Returns { applied, failed }; a row that fails stays pending and is tried at
-     * the next start.
+     * Apply every row not applied yet (after a restore), in sequence order, each in its own
+     * transaction. A delete with a later put-back of the same thing is marked done without being
+     * applied; a put-back changes nothing by itself. Returns { applied, skipped, failed }; a row
+     * that fails stays pending and is tried at the next start.
      */
     applyPending() {
-      const rows = db.prepare('SELECT entry, kind, ref, at FROM deletion_log WHERE applied_at IS NULL ORDER BY at, entry').all();
+      const rows = db.prepare('SELECT entry, seq, kind, ref, target, at FROM deletion_log WHERE applied_at IS NULL ORDER BY seq, entry').all();
       const mark = db.prepare('UPDATE deletion_log SET applied_at = ? WHERE entry = ?');
+      const putBackAfter = db.prepare("SELECT 1 FROM deletion_log WHERE target = ? AND kind = 'put-back' AND seq > ? LIMIT 1");
       let applied = 0;
+      let skipped = 0;
       const failed = [];
       for (const row of rows) {
-        const k = KINDS[row.kind];
         try {
-          const ref = k?.ref(JSON.parse(row.ref));
+          const ref = anyRef(row.kind, JSON.parse(row.ref));
           if (!ref) throw new Error('unknown kind or malformed ref');
+          const skip = row.kind === 'put-back' || !!putBackAfter.get(row.target, row.seq);
           db.transaction(() => {
-            k.apply(db, ref, row.at, ctx);
+            if (!skip) applyOne(db, row.kind, ref, row.at, ctx);
             mark.run(now(), row.entry);
           })();
-          applied += 1;
+          if (skip) skipped += 1;
+          else applied += 1;
         } catch (e) {
           failed.push({ entry: row.entry, kind: row.kind, error: e.message });
         }
       }
-      return { applied, failed };
+      return { applied, skipped, failed };
     },
 
     pendingCount: () => db.prepare('SELECT COUNT(*) AS n FROM deletion_log WHERE applied_at IS NULL').get().n,
 
-    /** Rows not yet in the bucket, oldest first (at most `limit`). */
+    /** Rows not yet in the bucket, in sequence order (at most `limit`). */
     unshipped(limit = 500) {
-      return db.prepare('SELECT entry, kind, ref, at FROM deletion_log WHERE shipped_at IS NULL ORDER BY at, entry LIMIT ?').all(limit);
+      return db.prepare('SELECT entry, seq, kind, ref, at FROM deletion_log WHERE shipped_at IS NULL ORDER BY seq, entry LIMIT ?').all(limit);
     },
+    /** Mark these rows (by entry id) sent, and raise the last number known sent. */
     markShipped(entries, at = now()) {
       const m = db.prepare('UPDATE deletion_log SET shipped_at = ? WHERE entry = ? AND shipped_at IS NULL');
+      const seqOf = db.prepare('SELECT seq FROM deletion_log WHERE entry = ?').pluck();
       db.transaction(() => {
-        for (const e of entries) m.run(at, e);
+        let top = 0;
+        for (const e of entries) {
+          m.run(at, e);
+          top = Math.max(top, seqOf.get(e) ?? 0);
+        }
+        if (top) raiseMeta(db, 'last_shipped_seq', top);
       })();
     },
-    /** The bucket object's text for these rows. */
-    batchFor: (rows) => batchText(signingKeyOf(db), rows.map(entryOf)),
+    /** The bucket object for these rows: { text, from, to }. */
+    batchFor(rows) {
+      const entries = rows.map(entryOf);
+      const text = batchText(signingKeyOf(db), entries);
+      const { from, to } = JSON.parse(text);
+      return { text, from, to };
+    },
     /** How many rows wait to go, and since when (null when none). */
     waiting() {
       const r = db.prepare('SELECT COUNT(*) AS n, MIN(at) AS oldest FROM deletion_log WHERE shipped_at IS NULL').get();
       return { n: r.n, oldestAt: r.oldest ?? null };
     },
     /**
-     * Drop applied rows older than KEEP_MS, and remember the cut: no backup is kept that long,
-     * so no restore needs them, and a restore skips bucket entries older than the cut.
+     * Drop rows older than KEEP_MS that are both sent and applied (never one still to send).
+     * At most once an hour unless `force`.
      */
-    prune() {
-      const cut = now() - KEEP_MS;
-      db.transaction(() => {
-        db.prepare('DELETE FROM deletion_log WHERE at < ? AND applied_at IS NOT NULL').run(cut);
-        db.prepare(
-          `INSERT INTO deletion_log_meta (key, value) VALUES ('pruned_before', ?)
-           ON CONFLICT(key) DO UPDATE SET value = MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))`,
-        ).run(String(cut));
-      })();
+    prune({ force = false } = {}) {
+      const t = now();
+      if (!force && t - lastPrune < PRUNE_EVERY_MS) return 0;
+      lastPrune = t;
+      return db.prepare('DELETE FROM deletion_log WHERE at < ? AND applied_at IS NOT NULL AND shipped_at IS NOT NULL').run(t - KEEP_MS).changes;
     },
   };
 };
@@ -383,7 +574,11 @@ module.exports = {
   readBatch,
   batchText,
   signingKeyOf,
+  lastShippedOf,
   labFileRemover,
+  putBackFor,
+  idHash,
   KINDS,
   KEEP_MS,
+  PRUNE_EVERY_MS,
 };

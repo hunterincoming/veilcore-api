@@ -179,7 +179,11 @@ const fromJson = (s) => {
   }
 };
 
-const createRestore = (db) => {
+/**
+ * `onPutBack(table, row)` is told every row put back (deletion-log.js putBack): a delete of it
+ * made with a stolen key is then not applied again if an older backup is ever restored.
+ */
+const createRestore = (db, { onPutBack = () => {} } = {}) => {
   const tableNames = () => new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => t.name));
   const columnsOf = (t) => db.prepare(`SELECT name FROM pragma_table_info('${t}')`).all().map((c) => c.name);
   /** The tables in OWNERSHIP that exist now, with the columns they have. */
@@ -309,6 +313,7 @@ const createRestore = (db) => {
       const use = cols.filter((c) => row[c] !== undefined);
       try {
         db.prepare(`INSERT INTO ${t} (${use.join(', ')}) VALUES (${use.map(() => '?').join(', ')})`).run(...use.map((c) => row[c]));
+        onPutBack(t, row);
         if (RESERVE_IDS_OF.includes(t)) unreserve(t, row.id);
         restored++;
       } catch (e) {
@@ -355,6 +360,7 @@ const createRestore = (db) => {
     const cols = columnsOf(tbl).filter((c) => row[c] !== undefined);
     try {
       db.prepare(`INSERT INTO ${tbl} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...cols.map((c) => row[c]));
+      onPutBack(tbl, row);
       return { ok: true };
     } catch (e) {
       return { ok: false, code: 'failed', reason: String(e?.message ?? e).slice(0, 200) };

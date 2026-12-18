@@ -20,7 +20,7 @@ import { createLabResults, folderFiles } from '../lineage/lab-results.mjs';
 import { createLineage } from '../lineage/routes.mjs';
 
 const require = createRequire(import.meta.url);
-const { setupDeletionLog, importEntries, entriesIn, readBatch, batchText, signingKeyOf, labFileRemover, KEEP_MS } = require('../deletion-log.js');
+const { setupDeletionLog, importEntries, entriesIn, readBatch, batchText, signingKeyOf, lastShippedOf, labFileRemover, idHash, KEEP_MS } = require('../deletion-log.js');
 const { storedHolderKey } = require('../holder-key.js');
 
 const hex = (n = 32) => randomBytes(n).toString('hex');
@@ -35,7 +35,7 @@ const backupOf = (db) => db.serialize();
  */
 const restoreWith = (copy, live, { removeLabFile } = {}) => {
   const db = new Database(copy);
-  const text = live.batchFor(live.unshipped(10_000));
+  const { text } = live.batchFor(live.unshipped(10_000));
   const batch = readBatch(text, signingKeyOf(db));
   assert.ok(batch.entries, `the batch checks out: ${batch.error}`);
   importEntries(db, batch.entries.map((e) => ({ ...e, shipped: true })));
@@ -50,7 +50,7 @@ test('a batch is checked against the database\'s own key: changed, foreign or ma
   const db = new Database(':memory:');
   const log = setupDeletionLog(db);
   log.note('license', { id: 'LIC-1' });
-  const text = log.batchFor(log.unshipped());
+  const { text } = log.batchFor(log.unshipped());
   const key = signingKeyOf(db);
   assert.equal(readBatch(text, key).entries.length, 1);
 
@@ -60,28 +60,55 @@ test('a batch is checked against the database\'s own key: changed, foreign or ma
   assert.match(readBatch(batchText(randomBytes(32), JSON.parse(text).entries), key).error, /signature/, 'signed with another key');
   assert.match(readBatch('not json', key).error, /JSON/);
   assert.match(readBatch(text, undefined).error, /no signing key/);
+  assert.equal(readBatch(text, undefined).noKey, true);
+  // Changing the numbers it claims breaks the signature too.
+  const c = JSON.parse(text);
+  c.to += 5;
+  assert.match(readBatch(JSON.stringify(c), key).error, /signature/);
 
   // The key is made once and kept: a second setup does not change it.
   setupDeletionLog(db);
   assert.ok(signingKeyOf(db).equals(key));
 });
 
-test('only known kinds with well-formed ids are logged or imported; a lab id can\'t name a path', () => {
+test('only known kinds with well-formed ids are imported; an odd id is logged as its digest, never blocking the delete', () => {
   const db = new Database(':memory:');
   const log = setupDeletionLog(db);
-  assert.throws(() => log.note('everything', { id: 'x' }), /bad everything entry/);
-  assert.throws(() => log.note('record', { id: '../../etc' }), /bad record entry/);
-  assert.throws(() => log.note('lab-result', { id: '../x' }), /bad lab-result entry/);
+  assert.throws(() => log.note('everything', { id: 'x' }), /unknown kind/);
+  // An id that doesn't fit is logged as its digest: the delete goes ahead, the id isn't written.
+  for (const id of ['../../etc', 'has space', 'x'.repeat(129)]) log.note('record', { id });
+  log.note('lab-result', { id: '../x' });
+  const refs = db.prepare('SELECT ref FROM deletion_log ORDER BY seq').pluck().all().map((r) => JSON.parse(r));
+  assert.deepEqual(refs[0], { idHash: idHash('../../etc') });
+  assert.equal(JSON.stringify(refs).includes('etc'), false);
+  assert.deepEqual(refs[3], { idHash: idHash('../x'), withdrawn: false });
   const other = new Database(':memory:');
   setupDeletionLog(other);
   const n = importEntries(other, [
-    { e: hex(16), k: 'lab-result', r: { id: '../../data/veilcore.db' }, at: 1 },
-    { e: 'short', k: 'license', r: { id: 'LIC-1' }, at: 1 },
-    { e: hex(16), k: 'nope', r: { id: 'LIC-1' }, at: 1 },
-    { e: hex(16), k: 'license', r: { id: 'LIC-1', extra: 'kept out' }, at: 1 },
+    { e: hex(16), s: 1, k: 'lab-result', r: { id: '../../data/veilcore.db' }, at: 1 },
+    { e: 'short', s: 2, k: 'license', r: { id: 'LIC-1' }, at: 1 },
+    { e: hex(16), s: 3, k: 'nope', r: { id: 'LIC-1' }, at: 1 },
+    { e: hex(16), s: 4, k: 'license', r: { id: 'LIC-1' }, at: 1 },
+    { e: hex(16), k: 'license', r: { id: 'LIC-2' }, at: 1 },
+    { e: hex(16), s: 6, k: 'license', r: { id: 'LIC-1', extra: 'kept out' }, at: 1 },
   ]);
-  assert.equal(n, 1);
-  assert.deepEqual(JSON.parse(other.prepare('SELECT ref FROM deletion_log').get().ref), { id: 'LIC-1' });
+  assert.equal(n, 2);
+  assert.deepEqual(other.prepare('SELECT ref FROM deletion_log').pluck().all().map((r) => JSON.parse(r)), [{ id: 'LIC-1' }, { id: 'LIC-1' }]);
+});
+
+test('an id logged as its digest is found and deleted again by its digest', () => {
+  const db = new Database(':memory:');
+  db.exec('CREATE TABLE licenses (id TEXT PRIMARY KEY, holder_key TEXT NOT NULL, record_id TEXT, body TEXT NOT NULL, updated_at INTEGER NOT NULL)');
+  db.exec('CREATE TABLE license_tombstones (id TEXT PRIMARY KEY, holder_key TEXT NOT NULL, deleted_at INTEGER NOT NULL)');
+  const odd = 'licence with spaces';
+  db.prepare("INSERT INTO licenses VALUES (?, 'h1:x', NULL, '{}', 0)").run(odd);
+  db.prepare("INSERT INTO licenses VALUES ('LIC-KEEP', 'h1:x', NULL, '{}', 0)").run();
+  const live = setupDeletionLog(db);
+  const backup = backupOf(db);
+  live.note('license', { id: odd });
+  const { db: r } = restoreWith(backup, live);
+  assert.deepEqual(r.prepare('SELECT id FROM licenses').pluck().all(), ['LIC-KEEP']);
+  assert.deepEqual(r.prepare('SELECT id FROM license_tombstones').pluck().all(), [odd]);
 });
 
 test('passkey copies and the account copy: what was deleted after the backup is deleted again; what was deleted and made again before it stays', () => {
@@ -237,25 +264,67 @@ test('records, licences and notices by id: the row, its tombstone and what goes 
 test('an entry that can\'t be applied stays pending and is tried again; the rest are applied', () => {
   const db = new Database(':memory:');
   const log = setupDeletionLog(db);
-  db.prepare('INSERT INTO deletion_log (entry, kind, ref, at) VALUES (?, ?, ?, ?)').run(hex(16), 'license', '{"id":"LIC-9"}', 5);
-  db.prepare('INSERT INTO deletion_log (entry, kind, ref, at) VALUES (?, ?, ?, ?)').run(hex(16), 'license', 'not json', 6);
+  db.prepare('INSERT INTO deletion_log (entry, seq, kind, ref, target, at) VALUES (?, ?, ?, ?, ?, ?)').run(hex(16), 1, 'license', '{"id":"LIC-9"}', 'x', 5);
+  db.prepare('INSERT INTO deletion_log (entry, seq, kind, ref, target, at) VALUES (?, ?, ?, ?, ?, ?)').run(hex(16), 2, 'license', 'not json', 'y', 6);
   const r = log.applyPending();
   assert.equal(r.applied, 1);
   assert.equal(r.failed.length, 1);
   assert.equal(log.pendingCount(), 1);
 });
 
-test('old rows are pruned after 400 days, and a restore then skips entries older than the cut', () => {
+test('rows are pruned 30 days after they were sent and applied, never before they are sent; a restore skips what the backup knew was sent', () => {
   let t = 2_000_000_000_000;
   const db = new Database(':memory:');
   const log = setupDeletionLog(db, { now: () => t });
   log.note('license', { id: 'LIC-OLD' });
-  const old = entriesIn(db);
-  log.markShipped(old.map((e) => e.e));
+  log.note('license', { id: 'LIC-UNSENT' });
+  const sentRows = log.unshipped(1);
+  log.markShipped(sentRows.map((r) => r.entry));
+  assert.equal(lastShippedOf(db), 1);
   t += KEEP_MS + 1;
   log.note('license', { id: 'LIC-NEW' });
-  log.prune();
-  assert.deepEqual(entriesIn(db).map((e) => e.r.id), ['LIC-NEW']);
-  // The pruned entry comes back from the bucket: it predates the cut, so it is not applied again.
-  assert.equal(importEntries(db, old), 0);
+  assert.equal(log.prune({ force: true }), 1);
+  assert.deepEqual(entriesIn(db).map((e) => e.r.id), ['LIC-UNSENT', 'LIC-NEW'], 'an unsent row is never pruned');
+  // Pruning again within the hour does nothing; numbers keep going after a prune.
+  assert.equal(log.prune(), 0);
+  log.note('license', { id: 'LIC-4' });
+  assert.equal(entriesIn(db).at(-1).s, 4);
+  // A pruned entry offered again (from the bucket): its number is at or below the last sent, so it is skipped.
+  assert.equal(importEntries(db, [{ e: sentRows[0].entry, s: 1, k: 'license', r: { id: 'LIC-OLD' }, at: 1, shipped: true }]), 0);
+});
+
+test('HAZARD fixed: a record put back by the operator after a stolen-key delete is not deleted again by a restore', () => {
+  const db = new Database(':memory:');
+  db.exec(`CREATE TABLE records (id TEXT PRIMARY KEY, holder_key TEXT, body TEXT, updated_at INTEGER);
+           CREATE TABLE record_tombstones (id TEXT PRIMARY KEY, holder_key TEXT, fingerprint TEXT, deleted_at INTEGER);`);
+  const log = setupDeletionLog(db);
+  db.prepare("INSERT INTO records VALUES ('R3','victim','{}',0)").run();
+  db.prepare("INSERT INTO records VALUES ('R5','victim','{}',0)").run();
+  const backup = backupOf(db); // before the theft
+  // The leaver deletes both with a stolen key...
+  for (const id of ['R3', 'R5']) {
+    db.transaction(() => { db.prepare('DELETE FROM records WHERE id = ?').run(id); log.note('record', { id }); })();
+  }
+  // ...the reversal puts R3 back (holder-move-restore.js calls putBack for each row it inserts)...
+  db.prepare("INSERT INTO records VALUES ('R3','victim','{}',0)").run();
+  log.putBack('records', { id: 'R3' });
+  // ...and the holder then deletes R5 for real after it was put back, which must still count.
+  log.putBack('records', { id: 'R5' });
+  db.transaction(() => { log.note('record', { id: 'R5' }); })();
+  const { db: r } = restoreWith(backup, log);
+  assert.deepEqual(r.prepare('SELECT id FROM records').pluck().all(), ['R3']);
+});
+
+test('a key change\'s reversal and an operator\'s put-back log a put-back for each row they put back', async () => {
+  const { createRestore } = require('../holder-move-restore.js');
+  const db = new Database(':memory:');
+  db.exec(`CREATE TABLE records (id TEXT PRIMARY KEY, holder_key TEXT NOT NULL, body TEXT NOT NULL, updated_at INTEGER NOT NULL, first_seen INTEGER);
+           CREATE TABLE record_tombstones (id TEXT PRIMARY KEY, holder_key TEXT NOT NULL, fingerprint TEXT, deleted_at INTEGER NOT NULL);`);
+  const log = setupDeletionLog(db);
+  const r = createRestore(db, { onPutBack: (t, row) => log.putBack(t, row) });
+  assert.equal(r.putBackOne('records', { id: 'R7', holder_key: 'h1:a', body: '{}', updated_at: 0 }).ok, true);
+  const out = r.restore({ X: 'h1:x', Y: 'h1:y', copies: [{ tbl: 'records', row: { id: 'R8', holder_key: 'h1:y', body: '{}', updated_at: 0 } }] });
+  assert.equal(out.restored, 1);
+  const pb = db.prepare("SELECT ref FROM deletion_log WHERE kind = 'put-back' ORDER BY seq").pluck().all().map((x) => JSON.parse(x));
+  assert.deepEqual(pb, [{ k: 'record', r: { id: 'R7' } }, { k: 'record', r: { id: 'R8' } }]);
 });

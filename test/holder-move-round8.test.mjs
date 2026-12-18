@@ -489,8 +489,8 @@ const NOT_MOVED_TABLES = {
   license_invites: { why: 'licence invites, by their own tokens and nonces', columns: ['id', 'identity', 'label', 'created_at', 'accept_token_hash', 'issuer_token_hash', 'commit_hash', 'accepted_at', 'issuer_nonce', 'nonce_at', 'commitment', 'issuer_record', 'licensee_nonce', 'revealed_at', 'issue_tx', 'issued_at', 'activate_tx', 'activated_at', 'licensee_step_hash'] },
   passkey_vaults: { why: 'a passkey’s sealed vault, by a random vault id', columns: ['vault_id', 'write_hash', 'iv', 'ct', 'created_at', 'updated_at'] },
   payment_receipts: { why: 'payment partners’ signed receipts, by statement', columns: ['statement_fingerprint', 'partner', 'reference', 'receipt', 'signature', 'received_at'] },
-  prove_requests: { why: 'proof requests, by a random id', columns: ['id', 'identity', 'challenge', 'asker', 'created_at', 'answers', 'answer_token_hash', 'close_token_hash', 'closed_at', 'closed_tx'] },
-  deletion_log: { why: 'what people deleted, by the deleted thing\'s own ids, never a holder key (deletion-log.js)', columns: ['entry', 'kind', 'ref', 'at', 'shipped_at', 'applied_at'] },
+  prove_requests: { why: 'proof requests, by a random id', columns: ['id', 'identity', 'challenge', 'asker', 'created_at', 'answers', 'answer_token_hash', 'close_token_hash', 'closed_at', 'closed_tx', 'refused'] },
+  deletion_log: { why: 'what people deleted, by the deleted thing\'s own ids, never a holder key (deletion-log.js)', columns: ['entry', 'seq', 'kind', 'ref', 'target', 'at', 'shipped_at', 'applied_at'] },
   deletion_log_meta: { why: 'the deletion log\'s signing key and prune point', columns: ['key', 'value'] },
   retractions: { why: 'labs’ retractions, by attestation id', columns: ['attestation_id', 'body', 'retracted_at'] },
   // Made only under a setting, so not in this test's schema; listed from their CREATE TABLE.

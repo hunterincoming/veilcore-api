@@ -93,6 +93,19 @@ test('wrong answers are still taken until the right one is checked; then the req
   assert.equal((await call('POST', `/prove-requests/${id}/answers`, { txId: real, token: newToken().token })).status, 403);
 });
 
+test('the checker clears an answer its check refused: the place is free again, and that answer can\'t come back', async () => {
+  const { id, answer, close } = await ask();
+  const junk = hex();
+  assert.equal((await call('POST', `/prove-requests/${id}/answers`, { txId: junk, token: answer })).status, 200);
+  assert.equal((await call('POST', `/prove-requests/${id}/refuse`, { txId: junk, token: answer })).status, 403, 'not with the link\'s token');
+  const cleared = await call('POST', `/prove-requests/${id}/refuse`, { txId: junk, token: close });
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.json));
+  assert.deepEqual((await call('GET', `/prove-requests/${id}`)).json.answers, []);
+  const again = await call('POST', `/prove-requests/${id}/answers`, { txId: junk, token: answer });
+  assert.equal(again.status, 409);
+  assert.equal(again.json.reason, 'refused');
+});
+
 test('a request made without a close token (an older site) is never closed, and works as before', async () => {
   const answer = newToken();
   const r = await call('POST', '/prove-requests', { identity: hex(), challenge: hex(), answerTokenHash: answer.hash });

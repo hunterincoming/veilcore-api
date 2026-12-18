@@ -199,6 +199,8 @@ export const createLicenseInvites = (db, { now = () => Date.now(), limits = {} }
   const LINK_USED = {
     error: 'this invite was already accepted; its link can’t be used again. Finish on the phone or computer that accepted it, or bring that back from its backup',
     code: 409,
+    // A word the site can translate ('code' is the HTTP status here: server.js inviteReply).
+    reason: 'link-used',
   };
 
   return {

@@ -68,6 +68,7 @@ test('after an accept with a step token, the link opens nothing: the later steps
   const fromHistory = await call('POST', p('reveal'), { ...reveal, token: i.link });
   assert.equal(fromHistory.status, 409);
   assert.match(fromHistory.json.error, /already accepted; its link can’t be used again/);
+  assert.equal(fromHistory.json.reason, 'link-used', 'a word the site can translate');
   const reAccept = await call('POST', p('accept'), { commitHash: hex(), token: i.link, stepTokenHash: newToken().hash });
   assert.equal(reAccept.status, 409);
   // Even the same commitment again, without the step token: the link alone does nothing.

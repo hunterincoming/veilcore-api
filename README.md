@@ -249,35 +249,59 @@ database):
    ```
    (the endpoint and bucket are already in the service's variables). The file it replaces
    is kept beside it as `veilcore.db.before-restore-<time>`, and a leftover journal is
-   moved aside so SQLite can't replay it. It also brings back everything deleted since the
-   backup was taken (below) and prints `deletions to apply again at start-up: N`. If it
-   stops with `the deletions batch … did not open`, the batch is sealed to another key: put
-   that private key in `AGE_IDENTITY` too (it may hold both, the old and the new) and run it
-   again. If it stops with `not signed with this database's key`, someone other than the
-   registry wrote into the bucket: stop and look before going on.
+   moved aside so SQLite can't replay it. It also brings back the deletions made since the
+   backup was taken (below) and prints `deletions to apply again at start-up: N`. If it stops:
+   - `the deletions batch … did not open`: the batch is sealed to another key. Put that private
+     key in `AGE_IDENTITY` too (it may hold both, the old and the new) and run it again.
+   - `made before deletions were logged`: the backup is from before 18 Dec 2026 and holds no
+     signing key. Add `--deletions-key-from "<name of a newer backup>"` (from the same file
+     browser) and run it again.
+   - `holds no batch with deletion number …` or `missing deletion numbers …`: batches are not
+     where they should be. Check the backup's folder; don't go on until it is understood.
+   - `not signed with this database's key`: someone other than the registry may have written
+     into the bucket. Stop and look before going on.
 4. Set the start command back to empty (the default, `npm start`) and redeploy. Delete
    the read key. On start the log says `deletions applied again after a restore: N` before
    the registry answers anything. `DELETIONS NOT APPLIED` means some could not be: they stay
    waiting and are tried at every start; look at the log line's kinds.
 
-**Deletions and backups.** Backups are only for recovery, and a restore never brings back
-what someone deleted (`deletion-log.js`, 18 Dec 2026). Every delete a person asks for (a
-record, a licence, a licence notice, a withdrawn parentage proposal, a released obligation, a
-removed or withdrawn lab report, the account copy or one way in to it, a passkey copy) writes
-a line in `deletion_log`, in the same transaction: which kind, the ids that name it, when, and
-a random entry id. Never what it held: no body, name, proof code or holder key. Within seconds
-the backup sends new lines to the bucket under `<prefix>/<network>/deletions/`, sealed to the
-backup key and signed with a key kept in the database (so in every backup, and never in the
-bucket alone: the bucket's upload key can't add deletions of its own). `restore.mjs` copies
-into the restored file every line it lacks, from the bucket and from the file it replaces
-when that still opens, and the registry applies them when it starts, before it listens. A
-backup holds a line exactly when it holds the delete (one transaction), so a delete made after
-the backup is applied again, and one made before it is not: something deleted and then made
-again before the backup stays. A restore into service (`--replace`) without the bucket's
-deletions is refused; `--without-deletions` exists only for a bucket that is gone. What this
-can't cover: a delete made in the seconds before the whole volume is lost, while the bucket
-can't be reached (`GET /admin/backup` shows `deletionsWaiting`; `/alerts` says
-`deletions-behind` after an hour). Lines are kept 400 days, longer than any backup.
+**Deletions and backups.** Backups are only for recovery. A restore puts back the database as
+it was when the backup was taken, so whatever changed since is undone, with these exceptions
+(`deletion-log.js`, 18 Dec 2026), which are done again before the registry answers anything:
+
+- deleted things: a record, a licence, a licence notice, a withdrawn parentage proposal, a
+  released obligation, a removed or withdrawn lab report (and its file), the account copy or
+  one way in to it, a passkey copy;
+- sharing narrowed: a disclosure grant that stopped sharing a key or a value. Done again, the
+  record's grant is removed altogether (fail closed, nothing shared) until the holder's app
+  sends its grant again.
+
+How: each of these writes a line in `deletion_log` in the same transaction: a random entry
+id, a sequence number, the kind, the ids that name it (an id outside the usual form as its
+SHA-256), and when. Never what it held: no body, name, proof code, shared value or holder key.
+Within seconds the backup sends new lines to the bucket under `<prefix>/<network>/deletions/`,
+each batch named for the numbers it holds, sealed to the backup key and signed with a key kept
+in the database (in every backup, never in the bucket alone: the bucket's upload key can't add
+deletions of its own). `restore.mjs` copies into the restored file every line after the last
+number the backup knew was sent, from the bucket and from the file it replaces when that still
+opens; the numbers must run without a gap, so a wrong or empty folder can't pass. A backup
+holds a line exactly when it holds the change (one transaction), so a change made before the
+backup is not done again: something deleted and then made again before it stays. A reversal of
+a change of keys, or the operator putting a kept copy back, writes a "put back" line for each
+row it puts back; a delete with a later put-back of the same thing is not done again, so a
+record deleted with a stolen key and put back stays put back. A restore into service
+(`--replace`) without the bucket's lines is refused; `--without-deletions` exists only for a
+bucket that is gone. Lines are kept 30 days after they are sent and applied (never pruned
+before they are sent); the bucket's copies live as long as the backups.
+
+Not covered, and undone by a restore like any other change since the backup:
+- a change of keys, and its reversal (the kept copies are in the backup: redo the reversal);
+- a prove request closed, or an answer the checker cleared (it opens again until it expires);
+- an invite link used (the link's token works again until the invite expires);
+- anything else written since the backup: saves, new grants, wider sharing.
+- And a delete made in the seconds before the whole volume is lost, while the bucket can't be
+  reached, is in neither place (`GET /admin/backup` shows `deletionsWaiting`; `/alerts` says
+  `deletions-behind` after an hour).
 
 A record a holder deletes is zeroed in the live file
 (`secure_delete`), but stays in the backups taken before, and cannot be removed from them
@@ -1812,8 +1836,13 @@ in it is believed, the checker's page checks the answer on chain.
   the checker's own check on chain, its page sends `POST /prove-requests/:id/close` with that
   answer's `txId` and the close `token`. The registry can't check an answer itself (it never
   reads the chain), so only the page that can, closes. Until then, answers that fail the check
-  keep coming in within the limits above, so a wrong one can't lock out the right one. A
-  closed request keeps only its id and the answer it closed on, for a day; `GET` answers 404
+  still come in within the limits above (5 at a time). The checker's page clears each one its
+  check refused with `POST /prove-requests/:id/refuse` (`txId`, close `token`): its place is
+  free again, and that answer is refused if sent again (409, `reason: "refused"`). Someone
+  holding the link can still post new junk faster than it is cleared, so the real answer may
+  wait for a free place: the link stays a secret. A closed request keeps its id, its two token
+  hashes, when it was made and closed, and the answer it closed on, for a day (the identity,
+  challenge, asker and other answers are cleared at once); `GET` answers 404
   with `closed: true` (an older site shows "this request has ended"), and an answer is refused
   (409, `closed: true`) unless it is that same answer sent again. A request made without
   `closeTokenHash` can't be closed and expires after 7 days as before. `/health` lists
@@ -1851,7 +1880,7 @@ reveals. A swapped commitment can't be steered to show the same code.
 - The link works once (18 Dec 2026). The accept also takes `stepTokenHash`: the SHA-256 of a
   step token the licensee's browser keeps with its licence, never in a link. After that
   accept, the reveal and the activation take the step token, and the link's token opens
-  nothing more (409, "its link can't be used again"), except the same accept with the same
+  nothing more (409, `reason: "link-used"`), except the same accept with the same
   step token, sent again. Without it, whoever found the link in a browser's history or the
   message it came in could post a junk activation first, and the real one was refused. The
   site makes the step token from the licence secret it already keeps and backs up, so a

@@ -122,7 +122,8 @@ const KEY_CHANGED = {
   code: 'key-changed',
 };
 
-const createHolderMove = (db) => {
+/** `deletions` (deletion-log.js, optional): every row a reversal or a put-back puts back is logged there. */
+const createHolderMove = (db, { deletions } = {}) => {
   db.exec(`
     CREATE TABLE IF NOT EXISTS holder_moves (
       from_key     TEXT PRIMARY KEY,
@@ -283,7 +284,7 @@ const createHolderMove = (db) => {
   /** A hold set or changed; `since` stays from when it began. */
   const setHold = { run: (from, allowTo, until, since = holdOf.get(from)?.since ?? Date.now()) => setHoldRow.run(from, allowTo, until, since) };
   const oldHolds = db.prepare('SELECT COUNT(*) AS n FROM holder_move_holds WHERE until >= ? AND since IS NOT NULL AND since < ?');
-  const restorer = createRestore(db);
+  const restorer = createRestore(db, { onPutBack: (t, row) => deletions?.putBack(t, row) });
   const addUnrestored = db.prepare('INSERT INTO holder_move_unrestored (action_id, for_key, tbl, row_json, reason, at) VALUES (?,?,?,?,?,?)');
   const unrestoredCount = db.prepare('SELECT COUNT(*) AS n FROM holder_move_unrestored WHERE closed_at IS NULL');
   const openKeptFor = db.prepare('SELECT COUNT(*) AS n FROM holder_move_unrestored WHERE for_key = ? AND closed_at IS NULL');

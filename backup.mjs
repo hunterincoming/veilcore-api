@@ -317,9 +317,12 @@ const sendLabFiles = async (db, cfg, labDir, fetchImpl) => {
   return { sent, failed };
 };
 
-/** The bucket name for a batch of deletions: when it went, the key it is sealed to, and a random part. */
-export const deletionsObjectName = (cfg, at = new Date()) =>
-  `${cfg.prefix}/${cfg.network}/deletions/${stamp(at)}.key-${cfg.recipientId}.${randomBytes(6).toString('hex')}.age`;
+/**
+ * The bucket name for a batch of deletions: when it went, the key it is sealed to, the sequence
+ * numbers it holds (so a restore can see from the listing that none is missing), and a random part.
+ */
+export const deletionsObjectName = (cfg, from, to, at = new Date()) =>
+  `${cfg.prefix}/${cfg.network}/deletions/${stamp(at)}.key-${cfg.recipientId}.s${from}-${to}.${randomBytes(6).toString('hex')}.age`;
 
 /** Seal a batch's text to the backup key (age; no gzip, it is small). */
 export const sealText = async (text, recipient) => {
@@ -469,8 +472,9 @@ export const startBackups = ({ db, labDir = null, deletions = null, env = proces
         for (;;) {
           const rows = deletions.unshipped(DELETIONS_PER_OBJECT);
           if (!rows.length) break;
-          const body = await sealText(deletions.batchFor(rows), cfg.recipient);
-          await upload(cfg, deletionsObjectName(cfg), body, fetchImpl);
+          const batch = deletions.batchFor(rows);
+          const body = await sealText(batch.text, cfg.recipient);
+          await upload(cfg, deletionsObjectName(cfg, batch.from, batch.to), body, fetchImpl);
           deletions.markShipped(rows.map((r) => r.entry));
           sent += rows.length;
           state.deletionsLastSentAt = new Date().toISOString();
