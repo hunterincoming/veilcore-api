@@ -300,7 +300,10 @@ puts back (and for a grant it puts back to what the holder shared), with the log
 the copy it came from was taken. A delete or narrowing of the same thing numbered after that
 copy and before the put-back (what was done with the stolen key) is not done again, so a record
 deleted with a stolen key and put back stays put back; one the holder made before the copy was
-taken is still done again (a grant the holder narrowed stays narrowed, fail closed). A restore into service (`--replace`) without the bucket's lines is refused;
+taken is still done again (a grant the holder narrowed stays narrowed, fail closed). A copy
+without its number (taken by a build from before the log, or by an older build after a
+rollback) gets one from when it was taken: 0 before the log existed, otherwise the highest
+number written by then, so it never cancels the holder's own earlier change. A restore into service (`--replace`) without the bucket's lines is refused;
 `--without-deletions` exists only for a bucket that is gone (numbers are then given out again
 from the backup's, and a later restore can't tell those apart from the lost ones: restore again
 with the bucket as soon as it is back).

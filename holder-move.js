@@ -239,7 +239,10 @@ const createHolderMove = (db, { deletions } = {}) => {
   }
   // The deletion log's number when each copy was taken (deletion-log.js, review round 3): a row
   // put back from the copy cancels, after a restore, only deletes and narrowings numbered after
-  // it. A copy without one predates the log, so 0 is exact for it.
+  // it. A copy without one was taken by a build without the log: before the log existed (then 0),
+  // or by an older build run again after it (a rollback). Its number is then worked out from when
+  // it was taken: the highest log number written by then (deletion-log.js seqAt), never lower, so
+  // it can't cancel what the holder did before it (review round 4).
   for (const t of ['holder_move_snapshot', 'holder_move_before', 'holder_move_unrestored']) {
     if (!db.prepare(`SELECT 1 FROM pragma_table_info('${t}') WHERE name = 'deletion_seq'`).get()) {
       db.exec(`ALTER TABLE ${t} ADD COLUMN deletion_seq INTEGER`);
@@ -247,6 +250,8 @@ const createHolderMove = (db, { deletions } = {}) => {
   }
   /** The deletion log's last number now: what a copy taken now is as of. */
   const deletionSeqNow = () => deletions?.currentSeq() ?? 0;
+  /** A copy's number: the one kept with it, or for a copy without one, the log's number at `at`. */
+  const copySeq = (kept, at) => (Number.isSafeInteger(kept) ? kept : deletions?.seqAt(at) ?? 0);
   // When the operator closed a kept copy it couldn't put back (tenth review); NULL while open.
   if (!db.prepare("SELECT 1 FROM pragma_table_info('holder_move_unrestored') WHERE name = 'closed_at'").get()) {
     db.exec('ALTER TABLE holder_move_unrestored ADD COLUMN closed_at INTEGER');
@@ -283,7 +288,7 @@ const createHolderMove = (db, { deletions } = {}) => {
   const retire = db.prepare('INSERT INTO holder_moves (from_key, to_key, moved_at) VALUES (?,?,?)');
   const snapRow = db.prepare('INSERT INTO holder_move_snapshot (from_key, tbl, row_json, taken_at, deletion_seq) VALUES (?,?,?,?,?)');
   const snap = { run: (from, tbl, json, at) => snapRow.run(from, tbl, json, at, deletionSeqNow()) };
-  const snapOf = db.prepare('SELECT tbl, row_json, deletion_seq FROM holder_move_snapshot WHERE from_key = ? ORDER BY seq');
+  const snapOf = db.prepare('SELECT tbl, row_json, deletion_seq, taken_at FROM holder_move_snapshot WHERE from_key = ? ORDER BY seq');
   const dropSnap = db.prepare('DELETE FROM holder_move_snapshot WHERE from_key = ?');
   // Not while a reversal of that move waits (fourth review: one asked for on day 14 was lost to
   // the hourly sweep before the hour's wait was over).
@@ -342,7 +347,7 @@ const createHolderMove = (db, { deletions } = {}) => {
   };
   const addBeforeRow = db.prepare('INSERT INTO holder_move_before (reversal_id, tbl, row_json, at, deletion_seq) VALUES (?,?,?,?,?)');
   const addBefore = { run: (id, tbl, json, at) => addBeforeRow.run(id, tbl, json, at, deletionSeqNow()) };
-  const beforeOf = db.prepare('SELECT tbl, row_json, deletion_seq FROM holder_move_before WHERE reversal_id = ? ORDER BY seq');
+  const beforeOf = db.prepare('SELECT tbl, row_json, deletion_seq, at FROM holder_move_before WHERE reversal_id = ? ORDER BY seq');
   const dropBefore = db.prepare('DELETE FROM holder_move_before WHERE reversal_id = ?');
   const dropOldBefore = db.prepare('DELETE FROM holder_move_before WHERE at < ?');
   const dropQuarantined = db.prepare('DELETE FROM holder_move_quarantine WHERE reversal_id = ?');
@@ -631,7 +636,7 @@ const createHolderMove = (db, { deletions } = {}) => {
         // move, the holder's side of shared rows too; what anyone else wrote since stays. Every row
         // the receiving key holds now is kept in quarantine first, as it is (an undo puts it back).
         // As of when the copy was taken: a put-back cancels only what came after (deletion-log.js).
-        const since = Math.min(...snapshot.map((s) => s.deletion_seq ?? 0));
+        const since = Math.min(...snapshot.map((s) => copySeq(s.deletion_seq, s.taken_at)));
         const res = restorer.restore({
           X: r.to_key,
           Y: r.from_key,
@@ -791,7 +796,9 @@ const createHolderMove = (db, { deletions } = {}) => {
           return { status: 409, error: 'the key it was kept for has changed keys since, and the copy is sealed for the old one: it can’t go back automatically', code: 'moved-on' };
         }
         const row = fromJson(u.row_json);
-        const res = restorer.putBackOne(u.tbl, row, u.deletion_seq ?? 0);
+        // Without a kept number, its time is when it was set aside (later than its copy): the number
+        // then is at least the copy's, so it cancels no more than its copy would.
+        const res = restorer.putBackOne(u.tbl, row, copySeq(u.deletion_seq, u.at));
         if (!res.ok) return { status: 409, error: `it still can’t go back: ${res.reason}`, code: res.code };
         db.prepare('DELETE FROM holder_move_unrestored WHERE seq = ?').run(u.seq);
         if (RESERVE_IDS_OF.includes(u.tbl) && row?.id) endOpenHold(u.tbl, row.id, now);
@@ -865,7 +872,7 @@ const createHolderMove = (db, { deletions } = {}) => {
         const N = r.to_key;
         const backRows = beforeOf.all(r.id);
         const back = backRows.map((q) => ({ tbl: q.tbl, row: fromJson(q.row_json) }));
-        const since = backRows.length ? Math.min(...backRows.map((q) => q.deletion_seq ?? 0)) : 0;
+        const since = backRows.length ? Math.min(...backRows.map((q) => copySeq(q.deletion_seq, q.at))) : 0;
         // Back to what the receiving key held when it was reversed, by the same restore a
         // reversal uses: what anyone else did during the hold stays. What the old key holds now is
         // kept as a new snapshot (all of it, kept-for-others rows too), so this undo can itself be

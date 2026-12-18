@@ -474,6 +474,11 @@ const setupDeletionLog = (db, { now = () => Date.now(), removeLabFile } = {}) =>
     db.prepare("INSERT OR IGNORE INTO deletion_log_meta (key, value) VALUES ('signing_key', ?)").run(randomBytes(32).toString('hex'));
   }
   db.prepare("INSERT OR IGNORE INTO deletion_log_meta (key, value) VALUES ('next_seq', '1')").run();
+  // When this database first had the log: a copy taken before then is as of number 0 (seqAt).
+  // (The real clock if `now` isn't ready yet: server.js sets this up before its own clock.)
+  let startedAt;
+  try { startedAt = now(); } catch { startedAt = Date.now(); }
+  db.prepare("INSERT OR IGNORE INTO deletion_log_meta (key, value) VALUES ('started_at', ?)").run(String(startedAt));
   const insert = db.prepare(
     `INSERT INTO deletion_log (entry, seq, kind, ref, target, at, shipped_at, applied_at)
      VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
@@ -520,6 +525,17 @@ const setupDeletionLog = (db, { now = () => Date.now(), removeLabFile } = {}) =>
     },
     /** The last number given out so far (0 if none): what a copy taken now is as of. */
     currentSeq: () => Math.max(0, metaInt(db, 'next_seq') - 1),
+    /**
+     * The log's number at time `t` (ms), for a copy that didn't keep one: 0 before the log
+     * existed; otherwise the highest number written at or before `t`, and never below the highest
+     * number pruned since (rows go after 30 days; when they are gone this errs high, so a put-back
+     * cancels less, never the holder's own earlier change).
+     */
+    seqAt(t) {
+      if (!Number.isSafeInteger(t) || t < metaInt(db, 'started_at')) return 0;
+      const live = db.prepare('SELECT MAX(seq) FROM deletion_log WHERE at <= ?').pluck().get(t) ?? 0;
+      return Math.max(live, metaInt(db, 'pruned_seq'));
+    },
     onNote(f) {
       listeners.add(f);
       return () => listeners.delete(f);
@@ -602,7 +618,12 @@ const setupDeletionLog = (db, { now = () => Date.now(), removeLabFile } = {}) =>
       const t = now();
       if (!force && t - lastPrune < PRUNE_EVERY_MS) return 0;
       lastPrune = t;
-      return db.prepare('DELETE FROM deletion_log WHERE at < ? AND applied_at IS NOT NULL AND shipped_at IS NOT NULL').run(t - KEEP_MS).changes;
+      return db.transaction(() => {
+        const cond = 'at < ? AND applied_at IS NOT NULL AND shipped_at IS NOT NULL';
+        const top = db.prepare(`SELECT MAX(seq) FROM deletion_log WHERE ${cond}`).pluck().get(t - KEEP_MS);
+        if (top) raiseMeta(db, 'pruned_seq', top);
+        return db.prepare(`DELETE FROM deletion_log WHERE ${cond}`).run(t - KEEP_MS).changes;
+      })();
     },
   };
 };
