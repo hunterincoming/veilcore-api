@@ -379,3 +379,42 @@ test('a deleted record’s check page gives the day it was deleted, not the minu
   assert.equal(v.json.deletedOn, new Date().toISOString().slice(0, 10));
   assert.equal('deletedAt' in v.json, false);
 });
+
+test('a reversal logs each record it puts back with the deletion log\'s number at the change of keys: the holder\'s own earlier delete stays done, the leaver\'s is cancelled (PR #22, round 3)', async () => {
+  const { holder: K, vault: kv, records } = await holderWith(2, 'R3-PB');
+  const [mine, stolen] = records.map((r) => r.id);
+  const lastSeq = () => db.prepare('SELECT MAX(seq) AS n FROM deletion_log').get().n ?? 0;
+  // The holder deletes one record before anything happens.
+  assert.equal((await call('DELETE', '/api/records', K, { ids: [mine] })).status, 200);
+  const mineSeq = lastSeq();
+  // The leaver moves to their own key L and deletes the other.
+  const L = key();
+  assert.equal(await siteStages(K, kv, L, randomBytes(32)), 0);
+  assert.equal((await call('POST', '/api/holder/move', K, { to: L })).status, 200);
+  const snapSeq = db.prepare('SELECT MIN(deletion_seq) AS n FROM holder_move_snapshot WHERE from_key = ?').get(storedHolderKey(K)).n;
+  assert.equal(snapSeq, mineSeq, 'the copy is as of the holder\'s delete');
+  assert.equal((await call('DELETE', '/api/records', L, { ids: [stolen] })).status, 200);
+  const stolenSeq = lastSeq();
+  // The operator reverses: the stolen record goes back, with a put-back as of the copy.
+  assert.equal((await reverse({ from: storedHolderKey(K), allowTo: storedHolderKey(key()) })).status, 200);
+  const pb = db.prepare("SELECT seq, ref FROM deletion_log WHERE kind = 'put-back' AND json_extract(ref, '$.r.id') = ?").get(stolen);
+  assert.ok(pb, 'a put-back for the record the reversal put back');
+  const since = JSON.parse(pb.ref).since;
+  assert.ok(since >= mineSeq && since < stolenSeq && stolenSeq < pb.seq, JSON.stringify({ since, mineSeq, stolenSeq, pb: pb.seq }));
+});
+
+test('a copy that kept no number (taken by an older build after a rollback) is numbered from when it was taken (PR #22, round 4)', async () => {
+  const { holder: K, vault: kv, records } = await holderWith(2, 'R3-NULL');
+  const [mine, stolen] = records.map((r) => r.id);
+  assert.equal((await call('DELETE', '/api/records', K, { ids: [mine] })).status, 200);
+  const mineSeq = db.prepare('SELECT MAX(seq) AS n FROM deletion_log').get().n;
+  const L = key();
+  assert.equal(await siteStages(K, kv, L, randomBytes(32)), 0);
+  assert.equal((await call('POST', '/api/holder/move', K, { to: L })).status, 200);
+  // As an older build would have left it: no number with the copy.
+  db.prepare('UPDATE holder_move_snapshot SET deletion_seq = NULL WHERE from_key = ?').run(storedHolderKey(K));
+  assert.equal((await call('DELETE', '/api/records', L, { ids: [stolen] })).status, 200);
+  assert.equal((await reverse({ from: storedHolderKey(K), allowTo: storedHolderKey(key()) })).status, 200);
+  const pb = db.prepare("SELECT ref FROM deletion_log WHERE kind = 'put-back' AND json_extract(ref, '$.r.id') = ?").get(stolen);
+  assert.ok(JSON.parse(pb.ref).since >= mineSeq, 'never below the holder\'s own earlier delete');
+});

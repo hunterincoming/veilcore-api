@@ -99,7 +99,8 @@ export const page = ({ limit, offset } = {}) => ({
   offset: Math.max(Number.parseInt(offset, 10) || 0, 0),
 });
 
-export const createLineage = (db) => {
+/** `deletions` (deletion-log.js, optional): withdrawals and releases are logged there, to survive a restore. */
+export const createLineage = (db, { deletions } = {}) => {
   db.exec(`
     CREATE TABLE IF NOT EXISTS descent_edges (
       child       TEXT NOT NULL,
@@ -248,7 +249,11 @@ export const createLineage = (db) => {
     withdrawParent(child, holderKey) {
       const c = hex(bytes(child));
       requireHolder(c, holderKey, 'withdrawing a proposal');
-      const info = db.prepare('DELETE FROM descent_proposals WHERE child = ?').run(c);
+      const info = db.transaction(() => {
+        const out = db.prepare('DELETE FROM descent_proposals WHERE child = ?').run(c);
+        if (out.changes > 0) deletions?.note('descent-proposal', { child: c });
+        return out;
+      })();
       if (info.changes === 0) throw new Error('no parentage proposed for that record');
       return { withdrawn: true };
     },
@@ -319,9 +324,17 @@ export const createLineage = (db) => {
      */
     discharge(record, obligation, holderKey) {
       const r = hex(bytes(record)), o = hex(bytes(obligation));
-      const info = db
-        .prepare('DELETE FROM obligations_v2 WHERE record = ? AND obligation = ? AND beneficiary_key = ?')
-        .run(r, o, storedHolderKey(holderKey));
+      const key = storedHolderKey(holderKey);
+      const info = db.transaction(() => {
+        // Which ones, by beneficiary id, for the deletion log (never the key's digest).
+        const ids = db
+          .prepare('SELECT beneficiary_id FROM obligations_v2 WHERE record = ? AND obligation = ? AND beneficiary_key = ?')
+          .pluck()
+          .all(r, o, key);
+        const out = db.prepare('DELETE FROM obligations_v2 WHERE record = ? AND obligation = ? AND beneficiary_key = ?').run(r, o, key);
+        for (const b of ids) deletions?.note('obligation', { record: r, obligation: o, beneficiaryId: b });
+        return out;
+      })();
       if (info.changes === 0) throw new Forbidden('no such obligation in your favour');
       return { record: r, obligation: o, released: true, root: stateDigest() };
     },

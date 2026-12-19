@@ -37,6 +37,22 @@
 // the issuer's own words for the licensee (shown to them), cleaned like a prove request's
 // asker. Ids and tokens are 128 random bits. Invites expire after 30 days.
 //
+// The link works once (18 Dec 2026). Each step being one-time was not enough: the accept token
+// stayed good for the reveal and the activation for 30 days, and it sits in the link, so in
+// the browser's history and wherever the link was sent. Whoever found it there could post a
+// junk activation first, and the real one was refused as "already activated". Now the
+// licensee's accept also carries `stepTokenHash`: the SHA-256 of a STEP token the licensee's
+// browser keeps with its license (never in a link). Once that accept is taken, the link's token
+// opens nothing more: the reveal and the activation take only the step token, and accepting
+// again with the link is refused unless it is the same accept with the same step token (a
+// retry after a lost reply). The site makes the step token from the license secret it already
+// keeps and backs up (SHA-256 over a fixed tag, the invite id and the secret), so a restored
+// backup can still finish the license, and nothing new has to be stored or saved.
+// An accept without `stepTokenHash` (a site from before this) is still taken, and that invite
+// keeps the old rule: its link's token works for its later steps until the invite expires.
+// The issuer token is unchanged: it never travels in a link, and the issuer needs it for the
+// nonce, the issue and opening the deal.
+//
 // SPDX-License-Identifier: Apache-2.0
 
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -117,6 +133,10 @@ export const createLicenseInvites = (db, { now = () => Date.now(), limits = {} }
       activated_at       INTEGER
     )
   `);
+  // The licensee's step token (its SHA-256), set by the accept (18 Dec 2026).
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('license_invites') WHERE name = 'licensee_step_hash'").get()) {
+    db.exec('ALTER TABLE license_invites ADD COLUMN licensee_step_hash TEXT');
+  }
   db.exec('CREATE INDEX IF NOT EXISTS license_invites_created ON license_invites(created_at)');
 
   const asks = new Map();
@@ -150,6 +170,8 @@ export const createLicenseInvites = (db, { now = () => Date.now(), limits = {} }
     ID.test(String(id)) ? db.prepare('SELECT * FROM license_invites WHERE id = ?').get(String(id)) : undefined;
   const live = (r) => r && now() - r.created_at <= L.ttlMs;
   const tokenOk = (token, hash) => typeof token === 'string' && TOKEN.test(token) && sameHash(inviteTokenHash(token), hash);
+  /** The licensee's write token after the accept: the step token once there is one, the link's before. */
+  const licenseeOk = (r, token) => tokenOk(token, r.licensee_step_hash ?? r.accept_token_hash);
   const view = (r) => ({
     id: r.id,
     identity: r.identity,
@@ -173,6 +195,13 @@ export const createLicenseInvites = (db, { now = () => Date.now(), limits = {} }
     code: 403,
   };
   const GONE = { error: 'no such invite, or it has expired', code: 404 };
+  /** The link's token after it was used to accept: plain words, no detail. */
+  const LINK_USED = {
+    error: 'this invite was already accepted; its link can’t be used again. Finish on the phone or computer that accepted it, or bring that back from its backup',
+    code: 409,
+    // A word the site can translate ('code' is the HTTP status here: server.js inviteReply).
+    reason: 'link-used',
+  };
 
   return {
     /**
@@ -216,7 +245,7 @@ export const createLicenseInvites = (db, { now = () => Date.now(), limits = {} }
     revealedFor(id, token, { issuerOnly = false } = {}) {
       const r = row(id);
       if (!live(r) || !r.commitment) return false;
-      return tokenOk(token, r.issuer_token_hash) || (!issuerOnly && tokenOk(token, r.accept_token_hash));
+      return tokenOk(token, r.issuer_token_hash) || (!issuerOnly && licenseeOk(r, token));
     },
 
     get(id) {
@@ -226,17 +255,34 @@ export const createLicenseInvites = (db, { now = () => Date.now(), limits = {} }
 
     /**
      * The licensee accepts, committing first: `commitHash` is SHA-256 of its commitment,
-     * issuer record and nonce (license-invites.ts commitHashOf), with the accept token. Once:
-     * the same hash again is fine (a retried send), a different one is refused.
+     * issuer record and nonce (license-invites.ts commitHashOf), with the accept token, and
+     * `stepTokenHash`, the SHA-256 of the step token its later steps will use. Once: the same
+     * accept again is fine (a retried send), anything else is refused, and after an accept
+     * with a step token the link's token opens nothing more.
      */
-    accept(id, { commitHash, token } = {}) {
+    accept(id, { commitHash, token, stepTokenHash } = {}) {
       const r = row(id);
       if (!live(r)) return GONE;
       if (!tokenOk(token, r.accept_token_hash)) return LINK_REFUSED;
       const h = hex64(commitHash);
       if (!HEX64.test(h)) return { error: 'commitHash must be 64 hex characters', code: 400 };
-      if (r.commit_hash) return r.commit_hash === h ? { ok: true } : { error: 'this invite was already accepted', code: 409 };
-      db.prepare('UPDATE license_invites SET commit_hash = ?, accepted_at = ? WHERE id = ?').run(h, now(), r.id);
+      const step = stepTokenHash === undefined || stepTokenHash === null ? null : hex64(stepTokenHash);
+      if (step !== null && !HEX64.test(step)) return { error: 'stepTokenHash must be 64 hex characters', code: 400 };
+      if (step !== null && (step === r.accept_token_hash || step === r.issuer_token_hash)) {
+        return { error: 'the step token must differ from the invite’s tokens', code: 400 };
+      }
+      if (r.commit_hash) {
+        // Taken with a step token: only that same accept again, so a retry is answered but the
+        // link alone does nothing. Taken without one (an older site): as before.
+        if (r.licensee_step_hash) return r.commit_hash === h && step === r.licensee_step_hash ? { ok: true } : LINK_USED;
+        return r.commit_hash === h ? { ok: true } : { error: 'this invite was already accepted', code: 409 };
+      }
+      db.prepare('UPDATE license_invites SET commit_hash = ?, accepted_at = ?, licensee_step_hash = ? WHERE id = ?').run(
+        h,
+        now(),
+        step,
+        r.id,
+      );
       return { ok: true };
     },
 
@@ -254,14 +300,15 @@ export const createLicenseInvites = (db, { now = () => Date.now(), limits = {} }
     },
 
     /**
-     * The licensee reveals what it committed to, with the accept token, after the issuer's
+     * The licensee reveals what it committed to, with its step token (the link's, on an
+     * invite accepted without one), after the issuer's
      * nonce: the commitment, the issuer record it names and its nonce. Refused unless they
      * hash to the commitHash it posted (the issuer's page checks the same). Once.
      */
     reveal(id, { commitment, issuerRecord, licenseeNonce, token } = {}) {
       const r = row(id);
       if (!live(r)) return GONE;
-      if (!tokenOk(token, r.accept_token_hash)) return LINK_REFUSED;
+      if (!licenseeOk(r, token)) return r.licensee_step_hash && tokenOk(token, r.accept_token_hash) ? LINK_USED : LINK_REFUSED;
       if (!r.issuer_nonce) return { error: 'the issuer has not answered yet', code: 409 };
       const c = hex64(commitment);
       const h = hex64(issuerRecord);
@@ -290,11 +337,11 @@ export const createLicenseInvites = (db, { now = () => Date.now(), limits = {} }
       return { ok: true };
     },
 
-    /** The licensee's countersignLicense transaction id, with the accept token. After an issue, once. */
+    /** The licensee's countersignLicense transaction id, with its step token (the link's, on an older invite). After an issue, once. */
     activated(id, { txId, token } = {}) {
       const r = row(id);
       if (!live(r)) return GONE;
-      if (!tokenOk(token, r.accept_token_hash)) return LINK_REFUSED;
+      if (!licenseeOk(r, token)) return r.licensee_step_hash && tokenOk(token, r.accept_token_hash) ? LINK_USED : LINK_REFUSED;
       if (!r.issue_tx) return { error: 'the issuer has not issued it yet', code: 409 };
       const t = hex64(txId);
       if (!HEX64.test(t)) return { error: 'txId must be 64 hex characters', code: 400 };

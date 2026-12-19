@@ -25,6 +25,10 @@
 // lab-results/<id>: they are already locked to the breeder's key, so they go as they are.
 // Which ones have gone is kept in the backup_lab_files table, so each run sends only new
 // ones. restore.mjs puts a backup back, and the lab files with it.
+// Deletions (deletion-log.js) go too, within seconds of each delete rather than once a day:
+// under deletions/, each batch sealed to the same public key and signed with a key kept in the
+// database. A restore (restore.mjs) brings them back, so whatever someone deleted after the
+// backup it restores is deleted again before the registry answers anything.
 // The bucket is meant to have Object Lock on (docs/backups in the README): even a stolen
 // upload key then cannot delete or overwrite a backup until its lock runs out.
 //
@@ -83,6 +87,12 @@ export const LARGE_BYTES = 1024 * 1024 * 1024;
 const UPLOAD_TIMEOUT_MS = 30 * 60_000; // a hung upload must not stop every later backup
 const PING_TIMEOUT_MS = 30_000;
 const LAB_ID = /^[A-Za-z0-9_-]{8,64}$/;
+/** Deletions waiting: sent this soon after a delete, and looked for this often in any case. */
+const DELETIONS_SOON_MS = 2_000;
+const DELETIONS_EVERY_MS = 60_000;
+/** Past this with a deletion still waiting to go, /alerts says deletions-behind. */
+export const DELETIONS_BEHIND_MS = 60 * 60_000;
+const DELETIONS_PER_OBJECT = 500;
 
 const isLoopback = (host) => host === '127.0.0.1' || host === 'localhost' || host === '[::1]';
 const BUCKET_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/i;
@@ -307,6 +317,28 @@ const sendLabFiles = async (db, cfg, labDir, fetchImpl) => {
   return { sent, failed };
 };
 
+/**
+ * The bucket name for a batch of deletions: when it went, the key it is sealed to, the sequence
+ * numbers it holds (so a restore can see from the listing that none is missing), and a random part.
+ */
+export const deletionsObjectName = (cfg, from, to, at = new Date()) =>
+  `${cfg.prefix}/${cfg.network}/deletions/${stamp(at)}.key-${cfg.recipientId}.s${from}-${to}.${randomBytes(6).toString('hex')}.age`;
+
+/**
+ * The bucket name for a head marker (deletion-log.js): the highest deletion number sent. One goes
+ * up with every send and every backup, so the newest is always recent, whatever the bucket's
+ * lifecycle has removed: a restore checks the folder against it (restore.mjs).
+ */
+export const headObjectName = (cfg, head, at = new Date()) =>
+  `${cfg.prefix}/${cfg.network}/deletions/${stamp(at)}.key-${cfg.recipientId}.head-${head}.${randomBytes(6).toString('hex')}.age`;
+
+/** Seal a batch's text to the backup key (age; no gzip, it is small). */
+export const sealText = async (text, recipient) => {
+  const e = new Encrypter();
+  e.addRecipient(recipient);
+  return e.encrypt(text);
+};
+
 /** Tell an outside monitor a backup landed. Its failure never fails the backup. */
 const pingMonitor = async (url, fetchImpl) => {
   const res = await fetchImpl(url, { method: 'GET', signal: AbortSignal.timeout(PING_TIMEOUT_MS) });
@@ -325,7 +357,7 @@ const reason = (e) => {
  * Start the schedule. Returns { status(), runNow() }. With backups off it does nothing
  * except say so once (louder on Railway, where an unbacked database is the real risk).
  */
-export const startBackups = ({ db, labDir = null, env = process.env, log = console.log, error = console.error, fetchImpl = fetch, firstRunMs = FIRST_RUN_MS, maxBytes = MAX_BYTES } = {}) => {
+export const startBackups = ({ db, labDir = null, deletions = null, env = process.env, log = console.log, error = console.error, fetchImpl = fetch, firstRunMs = FIRST_RUN_MS, maxBytes = MAX_BYTES, deletionsEveryMs = DELETIONS_EVERY_MS, deletionsSoonMs = DELETIONS_SOON_MS } = {}) => {
   const cfg = backupConfig(env);
   const secrets = backupSecrets(env);
   const state = {
@@ -347,6 +379,19 @@ export const startBackups = ({ db, labDir = null, env = process.env, log = conso
     recipientKind: cfg.on ? cfg.recipientKind : null,
     consecutiveFailures: 0,
     nextAt: null,
+    // Deletions (deletion-log.js): when a batch last went, and the last failure's short code.
+    deletionsLastSentAt: null,
+    deletionsLastError: null,
+  };
+  /** How many deletions wait to go and since when; behind once the oldest has waited an hour. */
+  const deletionsNow = () => {
+    if (!deletions) return {};
+    const w = deletions.waiting();
+    return {
+      deletionsWaiting: w.n,
+      deletionsOldestAt: w.oldestAt === null ? null : new Date(w.oldestAt).toISOString(),
+      deletionsBehind: w.oldestAt !== null && Date.now() - w.oldestAt > DELETIONS_BEHIND_MS,
+    };
   };
 
   if (!cfg.on) {
@@ -354,7 +399,11 @@ export const startBackups = ({ db, labDir = null, env = process.env, log = conso
     else if (Object.keys(env).some((k) => k.startsWith('RAILWAY_'))) {
       error('WARNING: no off-site backups are set up (BACKUP_* settings). If this volume is lost, every record is lost with it.');
     }
-    return { status: () => ({ on: false, ...(cfg.problem ? { problem: 'misconfigured' } : {}) }), runNow: async () => ({ ok: false, error: cfg.problem ? 'misconfigured' : 'off' }) };
+    return {
+      status: () => ({ on: false, ...(cfg.problem ? { problem: 'misconfigured' } : {}) }),
+      runNow: async () => ({ ok: false, error: cfg.problem ? 'misconfigured' : 'off' }),
+      sendDeletionsNow: async () => ({ ok: false, error: cfg.problem ? 'misconfigured' : 'off' }),
+    };
   }
 
   let running = null;
@@ -385,6 +434,16 @@ export const startBackups = ({ db, labDir = null, env = process.env, log = conso
     } finally {
       rmSync(snap.path, { force: true });
       rmSync(`${snap.path}.gz.age`, { force: true });
+    }
+    // The deletions head marker, fresh with every backup (restore.mjs checks the folder against
+    // the newest one), and anything still waiting to go.
+    if (deletions) {
+      try {
+        await upload(cfg, headObjectName(cfg, deletions.lastShipped()), await sealText(deletions.markerFor(), cfg.recipient), fetchImpl);
+      } catch (e) {
+        state.deletionsLastError = typeof e?.code === 'string' && /^[a-z0-9-]{1,32}$/.test(e.code) ? e.code : 'failed';
+      }
+      void sendDeletions();
     }
     // Lab files after the database: a database without its newest files restores fine
     // (those answer "ask the lab to send it again"), files without their database don't.
@@ -418,6 +477,61 @@ export const startBackups = ({ db, labDir = null, env = process.env, log = conso
     return running;
   };
 
+  // Deletions: sent soon after each one, and looked for every minute (a send that failed is
+  // tried again then). One run at a time; each object holds up to 500.
+  let sendingDeletions = null;
+  let soonTimer = null;
+  const sendDeletions = async () => {
+    if (!deletions) return { ok: true, sent: 0 };
+    if (sendingDeletions) return sendingDeletions;
+    sendingDeletions = (async () => {
+      // Yield first: with nothing to send this would otherwise finish, and clear the flag below,
+      // before the flag is even set, leaving it set for good (every later send then waited on it).
+      await null;
+      let sent = 0;
+      try {
+        for (;;) {
+          const rows = deletions.unshipped(DELETIONS_PER_OBJECT);
+          if (!rows.length) break;
+          const batch = deletions.batchFor(rows);
+          const body = await sealText(batch.text, cfg.recipient);
+          await upload(cfg, deletionsObjectName(cfg, batch.from, batch.to), body, fetchImpl);
+          // The marker before the rows are marked sent: a backup taken in between then never
+          // knows of a number the newest marker doesn't (a failed marker sends the batch again).
+          const head = Math.max(deletions.lastShipped(), batch.to);
+          await upload(cfg, headObjectName(cfg, head), await sealText(deletions.markerFor(head), cfg.recipient), fetchImpl);
+          deletions.markShipped(rows.map((r) => r.entry));
+          sent += rows.length;
+          state.deletionsLastSentAt = new Date().toISOString();
+          state.deletionsLastError = null;
+        }
+        return { ok: true, sent };
+      } catch (e) {
+        state.deletionsLastError = typeof e?.code === 'string' && /^[a-z0-9-]{1,32}$/.test(e.code) ? e.code : 'failed';
+        error(`backup: deletions not sent yet (${scrub(reason(e), secrets)}); trying again within a minute`);
+        return { ok: false, sent, error: state.deletionsLastError };
+      } finally {
+        sendingDeletions = null;
+      }
+    })();
+    return sendingDeletions;
+  };
+  let deletionsTimer = null;
+  if (deletions) {
+    deletions.onNote(() => {
+      if (soonTimer) return;
+      soonTimer = setTimeout(() => { soonTimer = null; void sendDeletions(); }, deletionsSoonMs);
+      soonTimer.unref?.();
+    });
+    deletionsTimer = setInterval(() => { void sendDeletions(); }, deletionsEveryMs);
+    deletionsTimer.unref?.();
+    // Anything left from before this start (a send that never made it) goes now.
+    if (deletions.waiting().n > 0) {
+      soonTimer = setTimeout(() => { soonTimer = null; void sendDeletions(); }, deletionsSoonMs);
+      soonTimer.unref?.();
+    }
+  }
+
   const startedAt = Date.now();
   log(`backup: on, to ${cfg.endpoint}/${cfg.bucket}/${cfg.prefix}/${cfg.network}/, sealed to key ${cfg.recipientId} (${cfg.recipientKind === 'hybrid' ? 'post-quantum hybrid' : 'X25519 only'}), every ${cfg.everyMs / 3600_000} h; first in ${Math.round(firstRunMs / 60_000)} min`);
   schedule(firstRunMs);
@@ -426,9 +540,15 @@ export const startBackups = ({ db, labDir = null, env = process.env, log = conso
     // success. What a monitor (or a person checking) should alarm on.
     status: () => ({
       ...state,
+      ...deletionsNow(),
       overdue: Date.now() - (state.lastSuccessAt ? Date.parse(state.lastSuccessAt) : startedAt + firstRunMs) > 2 * cfg.everyMs,
     }),
     runNow: () => run(),
-    stop: () => clearTimeout(timer),
+    sendDeletionsNow: () => sendDeletions(),
+    stop: () => {
+      clearTimeout(timer);
+      clearTimeout(soonTimer);
+      clearInterval(deletionsTimer);
+    },
   };
 };

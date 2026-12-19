@@ -76,7 +76,7 @@ const NO_COPY = { error: 'no such copy', code: 404 };
 const NO_SLOT = { error: 'no such way in', code: 404 };
 const NEEDS_KEY = { error: 'this copy needs its key', code: 403 };
 
-export const createAccountCopies = (db, { now = () => Date.now(), limits = {} } = {}) => {
+export const createAccountCopies = (db, { now = () => Date.now(), limits = {}, deletions } = {}) => {
   const L = { ...ACCOUNT_LIMITS, ...limits };
   db.exec(`
     CREATE TABLE IF NOT EXISTS account_copies (
@@ -238,6 +238,8 @@ export const createAccountCopies = (db, { now = () => Date.now(), limits = {} } 
       db.transaction(() => {
         st('DELETE FROM account_slots WHERE copy_id = ?').run(id);
         st('DELETE FROM account_copies WHERE copy_id = ?').run(id);
+        // Deleted again if a restored backup brings it back (deletion-log.js).
+        deletions?.note('account-copy', { id });
       })();
       return { deleted: true };
     },
@@ -273,7 +275,10 @@ export const createAccountCopies = (db, { now = () => Date.now(), limits = {} } 
       if (slotsOf(id).length <= 1) return { error: 'the last way in to a copy can’t be removed; delete the copy instead', code: 409 };
       const limited = overCopyLimit(id);
       if (limited) return limited;
-      st('DELETE FROM account_slots WHERE slot_id = ?').run(slotId);
+      db.transaction(() => {
+        st('DELETE FROM account_slots WHERE slot_id = ?').run(slotId);
+        deletions?.note('account-slot', { id: slotId });
+      })();
       return { removed: true };
     },
 

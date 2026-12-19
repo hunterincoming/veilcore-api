@@ -25,6 +25,26 @@
 // time it came in (answeredAt): the checker's page gives a transaction the network doesn't
 // know yet 15 minutes to appear, then refuses it.
 //
+// Closed once answered (18 Dec 2026). The registry can't tell a good answer from a bad one:
+// it never reads the chain, and nothing here is believed. The checker's page does, so the
+// checker closes the request once an answer passes its own check. Its browser makes a second
+// random token, the CLOSE token, keeps it, and sends the registry only its SHA-256 with the
+// request (closeTokenHash). The holder's link never carries it, so whoever finds that link
+// later (in a browser's history, a forwarded message) can't close a request before the real
+// answer comes, and can't answer one that is closed. Until it is closed, answers that fail the
+// checker's check still come in within the usual limits (5 at a time), and the checker's page
+// clears each one its check refused (refuse, with the close token); a cleared answer can't be
+// sent again. Someone holding the link can still fill the free places with new junk faster than
+// the checker's page clears them, and the real answer then waits for a free place: the link stays
+// a secret to keep. A closed request keeps its id, its two token hashes, when it was made and
+// closed, and the answer it closed on, so the holder's own retry of that same answer is still
+// taken; the identity, challenge, asker and other answers are cleared at once, and the row is
+// deleted a day later.
+// Reading a closed request answers 404 with `closed: true`: a site that doesn't know about
+// closing shows its "this request has ended" page, which is what the holder should see.
+// A request made without closeTokenHash (a site from before this) can't be closed and simply
+// expires after 7 days, as before.
+//
 // SPDX-License-Identifier: Apache-2.0
 
 import { cleanText } from './clean-text.mjs';
@@ -45,6 +65,10 @@ export const PROVE_LIMITS = {
   perClientDaily: 100,
   /** Expired requests are deleted at most this often. */
   sweepEveryMs: 60_000,
+  /** A closed request (its id and the answer it closed on) is kept this long, for a retried send. */
+  closedKeepMs: 86_400_000,
+  /** Answers the checker refused, remembered per request so they can't be sent again. */
+  maxRefused: 100,
 };
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -84,6 +108,12 @@ export const createProveRequests = (db, { now = () => Date.now(), limits = {} } 
   if (!db.prepare("SELECT 1 FROM pragma_table_info('prove_requests') WHERE name = 'answer_token_hash'").get()) {
     db.exec('ALTER TABLE prove_requests ADD COLUMN answer_token_hash TEXT');
   }
+  // Closing (18 Dec 2026): the checker's close token (its SHA-256), and when and on which answer.
+  for (const [col, type] of [['close_token_hash', 'TEXT'], ['closed_at', 'INTEGER'], ['closed_tx', 'TEXT'], ['refused', "TEXT NOT NULL DEFAULT '[]'"]]) {
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('prove_requests') WHERE name = ?").get(col)) {
+      db.exec(`ALTER TABLE prove_requests ADD COLUMN ${col} ${type}`);
+    }
+  }
   db.exec('CREATE INDEX IF NOT EXISTS prove_requests_created ON prove_requests(created_at)');
 
   /** client -> { day, n }. Bounded: past maxTrackedClients, other days' entries go, then the oldest. */
@@ -110,13 +140,18 @@ export const createProveRequests = (db, { now = () => Date.now(), limits = {} } 
     const t = now();
     if (t - lastSweep < L.sweepEveryMs) return;
     lastSweep = t;
-    db.prepare('DELETE FROM prove_requests WHERE created_at < ?').run(t - L.ttlMs);
+    db.prepare('DELETE FROM prove_requests WHERE created_at < ? OR closed_at < ?').run(t - L.ttlMs, t - L.closedKeepMs);
   };
   const liveCount = () =>
     db.prepare('SELECT COUNT(*) AS n FROM prove_requests WHERE created_at >= ?').get(now() - L.ttlMs).n;
   const row = (id) =>
     ID.test(String(id)) ? db.prepare('SELECT * FROM prove_requests WHERE id = ?').get(String(id)) : undefined;
-  const live = (r) => r && now() - r.created_at <= L.ttlMs;
+  const live = (r) => r && now() - r.created_at <= L.ttlMs && !(r.closed_at && now() - r.closed_at > L.closedKeepMs);
+  const CLOSED_ANSWER = {
+    error: 'this request was already answered, and the person who asked has checked the answer; nothing more is needed',
+    code: 409,
+    closed: true,
+  };
   /** Answers as stored: { txId, answeredAt }. Rows from before answeredAt held bare ids. */
   const answersOf = (r) =>
     JSON.parse(r.answers).map((a) => (typeof a === 'string' ? { txId: a, answeredAt: r.created_at } : a));
@@ -133,16 +168,21 @@ export const createProveRequests = (db, { now = () => Date.now(), limits = {} } 
   return {
     /**
      * The checker asks. `answerTokenHash` is the SHA-256 (hex) of the token in the link's
-     * fragment. `client` is the asking address's rate-limit bucket (server.js); omitted, no
+     * fragment; `closeTokenHash` (optional) the SHA-256 of the token the checker's page keeps
+     * to close the request once an answer checks out. `client` is the asking address's rate-limit bucket (server.js); omitted, no
      * per-address count is kept. Returns the request's id, which goes in the holder's link.
      */
-    ask({ identity, challenge, asker, answerTokenHash } = {}, client) {
+    ask({ identity, challenge, asker, answerTokenHash, closeTokenHash } = {}, client) {
       const i = String(identity ?? '').toLowerCase();
       const c = String(challenge ?? '').toLowerCase();
       const h = String(answerTokenHash ?? '').toLowerCase();
+      const k = closeTokenHash === undefined || closeTokenHash === null ? null : String(closeTokenHash).toLowerCase();
       if (!HEX64.test(i)) return { error: 'identity must be 64 hex characters', code: 400 };
       if (!HEX64.test(c)) return { error: 'challenge must be 64 hex characters', code: 400 };
       if (!HEX64.test(h)) return { error: 'answerTokenHash must be 64 hex characters', code: 400 };
+      if (k !== null && !HEX64.test(k)) return { error: 'closeTokenHash must be 64 hex characters', code: 400 };
+      // The same token for both would let whoever holds the holder's link close the request.
+      if (k !== null && k === h) return { error: 'the answer and close tokens must differ', code: 400 };
       const a = cleanAsker(asker);
       if (a === null) return { error: `asker must be text of at most ${L.askerMax} characters`, code: 400 };
       sweep();
@@ -153,15 +193,19 @@ export const createProveRequests = (db, { now = () => Date.now(), limits = {} } 
       const id = `PR-${randomHex(16).toUpperCase()}`;
       const t = now();
       db.prepare(
-        'INSERT INTO prove_requests (id, identity, challenge, asker, created_at, answer_token_hash) VALUES (?, ?, ?, ?, ?, ?)',
-      ).run(id, i, c, a, t, h);
+        'INSERT INTO prove_requests (id, identity, challenge, asker, created_at, answer_token_hash, close_token_hash) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run(id, i, c, a, t, h, k);
       return { id, expiresAt: t + L.ttlMs };
     },
 
-    /** Read a request: the holder's page shows it, the checker's page polls it for answers. */
+    /**
+     * Read a request: the holder's page shows it, the checker's page polls it for answers.
+     * Null when unknown or expired; `{ closed: true, closedAt }` once the checker closed it.
+     */
     get(id) {
       const r = row(id);
-      return live(r) ? view(r) : null;
+      if (!live(r)) return null;
+      return r.closed_at ? { closed: true, closedAt: r.closed_at } : view(r);
     },
 
     /**
@@ -181,11 +225,68 @@ export const createProveRequests = (db, { now = () => Date.now(), limits = {} } 
       }
       const t = String(txId ?? '').toLowerCase().replace(/^0x/, '');
       if (!HEX64.test(t)) return { error: 'txId must be 64 hex characters', code: 400 };
+      // Closed: the answer it closed on, sent again (a retry after a lost reply), is fine.
+      if (r.closed_at) return t === r.closed_tx ? { ok: true, answers: 1, closed: true } : CLOSED_ANSWER;
       const answers = answersOf(r);
       if (answers.some((a) => a.txId === t)) return { ok: true, answers: answers.length };
+      if (JSON.parse(r.refused ?? '[]').includes(t)) {
+        return { error: 'that answer was checked and refused by the person who asked; send the right one', code: 409, reason: 'refused' };
+      }
       if (answers.length >= L.maxAnswers) return { error: 'this request has all the answers it can take', code: 409 };
       answers.push({ txId: t, answeredAt: now() });
       db.prepare('UPDATE prove_requests SET answers = ? WHERE id = ?').run(JSON.stringify(answers), r.id);
+      return { ok: true, answers: answers.length };
+    },
+
+    /**
+     * The checker closes the request: one of its answers passed the checker's own check on
+     * chain. Needs the close token (only its hash was given with the request) and the answer it
+     * closes on, which must be one the request holds. Closing again is fine. Clears everything
+     * but the id and that answer; from then on no answer is taken but that one again.
+     */
+    close(id, { txId, token } = {}) {
+      const r = row(id);
+      if (!live(r)) return { error: 'no such request, or it has expired', code: 404 };
+      if (!r.close_token_hash) {
+        return { error: 'this request was made without a close token; it ends by itself after 7 days', code: 409 };
+      }
+      if (typeof token !== 'string' || !TOKEN.test(token) || !sameHash(tokenHash(token), r.close_token_hash)) {
+        return { error: 'only the page that asked can close this request', code: 403 };
+      }
+      const t = String(txId ?? '').toLowerCase().replace(/^0x/, '');
+      if (!HEX64.test(t)) return { error: 'txId must be 64 hex characters', code: 400 };
+      if (r.closed_at) return { ok: true, closed: true, closedAt: r.closed_at };
+      if (!answersOf(r).some((a) => a.txId === t)) return { error: 'that is not one of this request\'s answers', code: 409 };
+      const at = now();
+      db.prepare(
+        "UPDATE prove_requests SET closed_at = ?, closed_tx = ?, answers = '[]', identity = '', challenge = '', asker = '', refused = '[]' WHERE id = ?",
+      ).run(at, t, r.id);
+      return { ok: true, closed: true, closedAt: at };
+    },
+
+    /**
+     * Only for a definite failure on chain: the transaction exists and is not this proof (wrong
+     * call, challenge or identity). Never for "not found yet", "indexer unreachable" or any check
+     * that may pass later: a refused answer can't be sent again, so the real one would be locked
+     * out for good (review round 2).
+     *
+     * The checker clears an answer that failed its own check on chain, with the close token: its
+     * place is free again for the real answer, and the same answer can't be sent again (the last
+     * 100 are remembered). Refusing one already gone is fine.
+     */
+    refuse(id, { txId, token } = {}) {
+      const r = row(id);
+      if (!live(r)) return { error: 'no such request, or it has expired', code: 404 };
+      if (!r.close_token_hash) return { error: 'this request was made without a close token; its answers can\'t be cleared', code: 409 };
+      if (typeof token !== 'string' || !TOKEN.test(token) || !sameHash(tokenHash(token), r.close_token_hash)) {
+        return { error: 'only the page that asked can clear an answer', code: 403 };
+      }
+      const t = String(txId ?? '').toLowerCase().replace(/^0x/, '');
+      if (!HEX64.test(t)) return { error: 'txId must be 64 hex characters', code: 400 };
+      if (r.closed_at) return { error: 'this request is closed', code: 409, closed: true };
+      const answers = answersOf(r).filter((a) => a.txId !== t);
+      const refused = [...JSON.parse(r.refused ?? '[]').filter((x) => x !== t), t].slice(-L.maxRefused);
+      db.prepare('UPDATE prove_requests SET answers = ?, refused = ? WHERE id = ?').run(JSON.stringify(answers), JSON.stringify(refused), r.id);
       return { ok: true, answers: answers.length };
     },
   };
